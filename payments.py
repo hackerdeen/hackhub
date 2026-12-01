@@ -25,7 +25,7 @@ class Payments:
 def membership():
     month = datetime.utcnow()
     membership = []
-    for i in xrange(36):
+    for i in range(36):
         membership.append((month.month,month.year,Payments(month.month, month.year).count()))
         month += monthdelta(-1)
     return [m for m in membership if not m[-1] == 0] 
@@ -34,7 +34,7 @@ def member_list():
     month = datetime.utcnow()
     members = {}
     curr = hackhub.get_db().cursor()
-    for i in xrange(2):
+    for i in range(2):
         for user in Payments(month.month, month.year).payments:
             curr.execute("SELECT username, email FROM member WHERE username = ?", user)
             res = curr.fetchone()

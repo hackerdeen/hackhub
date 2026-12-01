@@ -3,7 +3,7 @@ import hackhub
 from hackhub import app
 from status import Status, StatusTable, new_status
 from member import Member
-import urllib
+import urllib.request, urllib.parse, urllib.error
 import random
 
 @app.route("/api/statuses", methods=['GET'])
@@ -43,7 +43,7 @@ def api_testing():
 @app.route("/api/wisdom")
 def api_wisdom():
     url = "http://idea.bodaegl.com/cah.json"
-    response = urllib.urlopen(url)
+    response = urllib.request.urlopen(url)
     data = json.loads(response.read())
     return jsonify(data)
 

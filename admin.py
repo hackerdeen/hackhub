@@ -24,7 +24,7 @@ def admin_home():
 @admin_required
 def admin_payment():
     member = Member(request.form['username'])
-    if 'month' in request.form.keys():
+    if 'month' in list(request.form.keys()):
         try:
             month = int(request.form['month'])
             if not(1 <= month <= 12):
@@ -92,7 +92,7 @@ def admin_applications():
             FROM application WHERE accepted=0 AND ignored=0 ORDER BY id DESC""")
         applications = cur.fetchall()
         cur.close()
-        print applications
+        print(applications)
         return render_template('admin_applications.html', applications=applications)
     else:
         id = int(request.form['id'])
@@ -105,7 +105,7 @@ def admin_applications():
             cur.close()
             return redirect('/hub/admin/applications')
 
-        details = dict(zip(row.keys(), row))
+        details = dict(zip(list(row.keys()), row))
         username = details['username']
         details['key'] = 0
         details['adm'] = 0

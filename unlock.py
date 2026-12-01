@@ -1,4 +1,4 @@
-from __future__ import print_function
+
 from paho import mqtt
 import paho.mqtt.client as paho
 from random import randrange

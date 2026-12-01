@@ -9,7 +9,7 @@ def login_required(f):
             return f(*args, **kwargs)
         else:
             return redirect("/hub/login")
-    func.func_name = "login_required"+f.func_name
+    func.__name__ = "login_required"+f.__name__
     return func
 
 def admin_required(f):
@@ -23,7 +23,7 @@ def admin_required(f):
                 return abort(403)
         else:
             return redirect("/hub/login")
-    func.func_name = "admin_required"+f.func_name
+    func.__name__ = "admin_required"+f.__name__
     return func
 
         

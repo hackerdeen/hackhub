@@ -85,7 +85,7 @@ class Member:
         t = date.today()
         res = []
         payments = ["%4d/%02d"%(p[0], p[1]) for p in self.get_payments()]
-        for m in xrange(1,num_months+1):
+        for m in range(1,num_months+1):
             month = (t.month-m)%12+1
             year = t.year+(t.month-m)/12
             month_str = "%4d/%02d"%(year, month)
@@ -109,7 +109,7 @@ class Member:
         return self.profile['remote']
     
     def update_profile(self, details):
-        for key in details.keys():
+        for key in list(details.keys()):
             if key in Member.schema:
                 db = hackhub.get_db()
                 cur = db.cursor()
@@ -160,7 +160,7 @@ def new_member(username, details):
     try:
         if Member(username).refresh_profile(): # Does the user exist?
             return False
-    except Exception, e:
+    except Exception as e:
         if not "No such member" in str(e):
             raise e
     db = hackhub.get_db()
@@ -173,7 +173,7 @@ def new_member(username, details):
     cur.close()
     try:
         m = Member(username)
-    except Exception, e:
+    except Exception as e:
         if not "No such member" in str(e):
             raise e
     m.update_profile(details)

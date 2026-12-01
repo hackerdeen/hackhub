@@ -9,7 +9,7 @@ from decorators import login_required
 from casclient import client as casclient
 from payments import membership
 import datetime
-import urllib
+import urllib.request, urllib.parse, urllib.error
 
 MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
           'August', 'September', 'October', 'November', 'December']
@@ -211,16 +211,16 @@ def open_door():
     if Member(session['username']).is_active():
         success, message = unlock(session['username'])
         if success:
-            return redirect('/hub/door/'+urllib.quote_plus(message))
+            return redirect('/hub/door/'+urllib.parse.quote_plus(message))
         else:
-            return redirect('/hub/door/'+urllib.quote_plus("Well that didn't work... " + message))
+            return redirect('/hub/door/'+urllib.parse.quote_plus("Well that didn't work... " + message))
     else:
-        return redirect('/hub/door/'+urllib.quote_plus("You have to pay to do that :)"))
+        return redirect('/hub/door/'+urllib.parse.quote_plus("You have to pay to do that :)"))
 
 
 @app.route('/hub/door/<msg>')
 def open_door_res(msg):
-    msg = urllib.unquote_plus(msg)
+    msg = urllib.parse.unquote_plus(msg)
     return render_template("open_door.html", response=msg)
 
 @app.route('/hub/door_code')

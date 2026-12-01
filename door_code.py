@@ -40,7 +40,7 @@ def use_code(code):
     cur.close()
 
 def add_url_code(username):
-    code = ''.join([random.choice(string.ascii_lowercase+string.digits) for n in xrange(64)])
+    code = ''.join([random.choice(string.ascii_lowercase+string.digits) for n in range(64)])
     db = get_db()
     cur = db.cursor()
     cur.execute("""SELECT code, username FROM url_codes WHERE username = ?""", (username,))

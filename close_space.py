@@ -15,11 +15,11 @@ def next_message():
 
 def close_space():
     current  = hackhub.Status()
-    print "Open condition:", current.status['open']
+    print("Open condition:", current.status['open'])
     if current.status['open']:
-        print "Updating status..."
+        print("Updating status...")
         hackhub.new_status(0, next_message().decode('utf-8'), 'hackhub')
-        print "Done."
+        print("Done.")
 
 if __name__=="__main__":
     close_space()

@@ -17,7 +17,7 @@ def api_membership_graph():
     matplotlib.use("Agg")
 
     import matplotlib.pyplot as plt
-    from cStringIO import StringIO
+    from io import StringIO
 
     page='''
 <html>
@@ -33,7 +33,7 @@ def api_membership_graph():
     counts = [x[2] for x in members]
     dates = [str(x[1])[-2:]+"/"+str(x[0]) for x in members]
     ax = plt.subplot(111)
-    ax.bar(range(len(dates)),counts,width=1)
+    ax.bar(list(range(len(dates))),counts,width=1)
     ax.set_xticks(np.arange(len(dates))+.5)
     ax.set_xticklabels(dates, rotation=90)
     plt.xlabel('Date')
@@ -49,7 +49,7 @@ def api_membership_graph():
 def members_list():
     from payments import member_list
     page = ''
-    for email, name in member_list().items():
+    for email, name in list(member_list().items()):
         line = name + " " + email + "\n"
         page += line
     return page
