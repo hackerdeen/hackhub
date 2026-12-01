@@ -1,153 +1,177 @@
-# HackHub on Python 3.13
+# HackHub
 
-The Fissix commit converted Python source syntax. The follow-up compatibility
-changes retain the existing `local_settings.py` interface, application routes,
-and all 12 SQLite tables. This checkout requires Python 3.13 and the packages
-in [requirements.txt](requirements.txt).
+Membership, payments, door access and space status for 57North Hacklab.
+Python 3.13 / Flask / SQLite, deployed on Debian 13 with Apache mod_wsgi.
+Authentication uses Keycloak CAS.
 
-## Debian 13 setup
+## Layout
 
-### Install packages
+```text
+/opt/hackhub/development/         # Git checkout, owned by deployment admin
+    .venv/                       # System-site-packages venv
+    local_settings.py            # Symlink to /etc/hackhub/local_settings.py
+/etc/hackhub/local_settings.py   # Configuration and secrets (root:hackhub, 0640)
+/home/hackhub/                   # Writable state (hackhub:hackhub, 0750)
+    hackhub.db
+    msgs.txt                     # Rotated by close_space.py
+    .cache/
+/etc/apache2/sites-available/hackhub.conf
+/var/log/apache2/hackhub-error.log
+```
 
-Run these commands on Debian 13 using its system Python 3.13. The package
-list includes Apache for deployment and the word list for SMS code generation.
+Run as `hackhub`; keep the checkout read-only to the service account. `/opt/hackhub/releases` is reserved for future versioned deployments.
+
+## Installation
 
 ```sh
 sudo apt update
-sudo apt install apache2 libapache2-mod-wsgi-py3 ca-certificates \
+sudo apt install git apache2 libapache2-mod-wsgi-py3 ca-certificates \
     python3-venv python3-flask python3-ldap python3-paho-mqtt \
     python3-matplotlib python3-requests python3-lxml python3-six \
     sqlite3 wbritish-small
-```
 
-From the HackHub checkout, create a virtual environment that can see the apt
-packages. `python-cas` is the only package installed by pip in this setup.
-Apt supplies its `requests`, `lxml`, and `six` dependencies.
+sudo adduser --system --group --home /home/hackhub \
+    --shell /usr/sbin/nologin hackhub
+sudo install -d -o root -g hackhub -m 750 /etc/hackhub
+sudo install -d -o hackhub -g hackhub -m 750 /home/hackhub /home/hackhub/.cache
+sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 755 /opt/hackhub/development
 
-```sh
+git clone -b modernisation https://github.com/hackerdeen/hackhub.git /opt/hackhub/development
+cd /opt/hackhub/development
 /usr/bin/python3 -m venv --system-site-packages .venv
 .venv/bin/python -m pip install --no-deps 'python-cas==1.6.0'
 .venv/bin/python -m pip check
 ```
 
-Use the same Debian Python installation for the virtual environment and
-mod_wsgi. The apt-installed LDAP extension is built for the system Python ABI.
-[Debian 13 python-ldap package](https://packages.debian.org/trixie/python3-ldap)
+Use Debian's System Python for both the venv and mod_wsgi. `wbritish-small` supplies the SMS code word list.
 
-### Configure HackHub
+## Configuration
 
-Create an untracked `local_settings.py` in the checkout, starting from
-`local_settings.py.example`. Restrict its permissions to the service account
-and deployment administrators. Keep a stable `SECRET_KEY` across workers and
-restarts. Generate it locally, for example with
-`.venv/bin/python -c 'import secrets; print(secrets.token_hex(32))'`.
-
-| Feature | Settings and external setup |
-| --- | --- |
-| Database and sessions | `SQLITE_DB` is the absolute path to the SQLite file. `SECRET_KEY` signs Flask sessions. Give the service account write access to the database and its directory for SQLite journals. |
-| Keycloak CAS | Set `CAS_SERVER_URL` to the realm's CAS base URL ending in `/protocol/cas/`. Set `CAS_SERVICE_URL` to the exact public callback for this instance, such as `https://hub.example.org/hub/login/ticket`, and allow it in the Keycloak CAS client. |
-| LDAP approval | Set `LDAP_URI`, `LDAP_BIND_DN`, `LDAP_PASSWORD`, `LDAP_MEMBERS_GROUP_DN`, and `LDAP_USERS_DN`. The bind account needs permission to modify the members group, and the service must trust the LDAPS certificate. |
-| MQTT unlock and SMS | Set `MQTT_BROKER` to the broker hostname, `MQTT_BROKER_PORT` to its TLS port as an integer, and supply `MQTT_BROKER_USER` and `MQTT_BROKER_PW`. Confirm the service trusts the broker certificate and the broker permits the existing `cmd` topic. Set `DOOR_CODE` if the authenticated door page should show an outside-door code. |
-| Email list and status writes | Set `EMAIL_LIST_PATH` to the export's URL path and restrict it to authorized consumers at the proxy. Set `status_api_secrets` to a Python dictionary mapping lowercase tokens to actor names. The status write endpoint includes the token in its URL, so protect or redact those access logs. |
-| Scheduled closing | Set `MESSAGES_FILE` to the absolute path of a writable copy of `msgs.txt` outside the checkout. Use the current rotation file if preserving its order. Run `/srv/hackhub/.venv/bin/python /srv/hackhub/close_space.py` from your scheduler as the service account. |
-
-For SMS, `wbritish-small` supplies `/usr/share/dict/british-english-small`.
-Members generate codes at `/hub/door_code`. Configure the inbound SMS provider
-to send an HTTPS form POST to `/api/sms` with the message text in the `Body`
-field. Restrict that endpoint to the provider at the proxy. SMS unlocking
-also needs the MQTT broker and door controller to be configured.
-
-### Initialize a new database
-
-For a new instance, create a writable state directory and seed the closing
-message file there. For example, with the `hackhub` service account already
-created, run these commands from the checkout:
+For a new installation only:
 
 ```sh
-sudo install -d -o hackhub -g hackhub -m 0750 /var/lib/hackhub
-sudo -u hackhub cp -n msgs.txt /var/lib/hackhub/msgs.txt
+sudo install -o root -g hackhub -m 640 /dev/null /etc/hackhub/local_settings.py
+sudoedit /etc/hackhub/local_settings.py
+ln -s /etc/hackhub/local_settings.py local_settings.py
+openssl rand -hex 32
 ```
 
-Set `MESSAGES_FILE = "/var/lib/hackhub/msgs.txt"` and point `SQLITE_DB` at
-a file that does not yet exist. Run the initialization command from the
-checkout as the service account. For an existing instance, point `SQLITE_DB` at its database.
-The existing schema requires no migration.
+`local_settings.py` overrides `settings.py` and is ignored by Git. Minimal configuration:
+
+```python
+SQLITE_DB = "/home/hackhub/hackhub.db"
+MESSAGES_FILE = "/home/hackhub/msgs.txt"
+SECRET_KEY = "<generated secret>"
+CAS_SERVER_URL = "https://sso.57north.org.uk/realms/master/protocol/cas/"
+CAS_SERVICE_URL = "https://hub.57north.org.uk/hub/login/ticket"
+EMAIL_LIST_PATH = None
+status_api_secrets = {}
+DOOR_CODE = None
+```
+
+The CAS URL is the base URL, not `/login`. Register the exact callback in Keycloak.
+
+| Integration | Settings |
+|---|---|
+| MQTT (v5, TLS) | `MQTT_BROKER`, `MQTT_BROKER_PORT` (int), `MQTT_BROKER_USER`, `MQTT_BROKER_PW` |
+| LDAP (application approval only) | `LDAP_URI`, `LDAP_BIND_DN`, `LDAP_PASSWORD`, `LDAP_MEMBERS_GROUP_DN`, `LDAP_USERS_DN` |
+| Outside door code | `DOOR_CODE` |
+| Mailing list export | `EMAIL_LIST_PATH` |
+| Status API | `status_api_secrets` (dict of lowercase tokens to actor names) |
+
+MQTT uses the `cmd` topic. Are we still using SMS? SMS providers POST a `Body` field to `/api/sms`; restrict the endpoint to authorised providers. Restrict any email export too. Use rotated credentials and verified TLS. Missing credentials do not disable all integration routes; isolate test deployments accordingly.
+
+## Database and state
+
+Restore a consistent SQLite backup with Apache stopped; account for any WAL or rollback journal when recovering raw files. Do not overwrite an existing database without a backup.
 
 ```sh
-.venv/bin/python -c 'from hackhub import init_db, new_status; init_db(); new_status(0, "Space closed", "hackhub")'
+sudo install -o hackhub -g hackhub -m 600 /path/to/hackhub.db /home/hackhub/hackhub.db
+sudo -u hackhub sqlite3 -readonly /home/hackhub/hackhub.db 'PRAGMA integrity_check;'
+sudo -u hackhub sh -c 'umask 077; cp -n msgs.txt /home/hackhub/msgs.txt'
 ```
 
-On a fresh test database, seed one member with `adm = 1` so you can sign in
-and approve applications. Replace `fixture-admin` with the exact username
-returned by CAS for your dedicated test account. Replace the database path
-with the value you set in `local_settings.py`.
+For a **new database only**, with `SQLITE_DB` pointing to a nonexistent file:
 
 ```sh
-sqlite3 /var/lib/hackhub/hackhub.db <<'SQL'
-INSERT INTO member (username, realname, nickname, email, address, key, adm, remote)
-VALUES ('fixture-admin', 'Fixture Admin', 'fixture-admin', 'fixture@example.invalid', '', 0, 1, 0);
-SQL
+sudo -u hackhub .venv/bin/python -c 'from hackhub import init_db, new_status; init_db(); new_status(0, "Space closed", "hackhub")'
 ```
 
-### Run under Apache
+Seed an initial administrator in the new database (`member.adm = 1`, username matching CAS). Never initialise a restored database.
 
-Enable mod_wsgi with `sudo a2enmod wsgi`. In the instance's Apache HTTPS
-virtual host, use the following directives. This example assumes the checkout
-and virtual environment are in `/srv/hackhub` and a `hackhub` service user
-and group already exist.
+## Apache
+
+`/etc/apache2/sites-available/hackhub.conf` (HTTPS terminated by an upstream proxy):
 
 ```apache
-WSGIDaemonProcess hackhub user=hackhub group=hackhub python-home=/srv/hackhub/.venv
-WSGIProcessGroup hackhub
-WSGIApplicationGroup %{GLOBAL}
-WSGIScriptAlias / /srv/hackhub/hackhub.wsgi
-
-<Directory /srv/hackhub>
-    Require all granted
-</Directory>
+<VirtualHost *:80>
+    ServerName hub.57north.org.uk
+    WSGIDaemonProcess hackhub user=hackhub group=hackhub \
+        python-home=/opt/hackhub/development/.venv \
+        python-path=/opt/hackhub/development
+    WSGIProcessGroup hackhub
+    WSGIApplicationGroup %{GLOBAL}
+    WSGIScriptAlias / /opt/hackhub/development/hackhub.wsgi
+    <Directory /opt/hackhub/development>
+        Require all granted
+    </Directory>
+    ErrorLog ${APACHE_LOG_DIR}/hackhub-error.log
+</VirtualHost>
 ```
 
-Point `MPLCONFIGDIR` at a writable directory in the service environment if the
-service user's home cannot hold Matplotlib's font cache. Validate the site
-with `sudo apache2ctl configtest`, then reload with
-`sudo systemctl reload apache2`. Check `/api/status/current` first, then
-verify login with the test account, the membership graph, and SMS delivery
-against a test broker and controller.
-[mod_wsgi virtual environments](https://modwsgi.readthedocs.io/en/develop/user-guides/virtual-environments.html)
+```sh
+sudo -u hackhub .venv/bin/python -B -c 'from hackhub import app; print(app.url_map)'
+sudo a2enmod wsgi
+sudo a2ensite hackhub
+sudo a2dissite 000-default
+sudo apache2ctl configtest
+sudo systemctl restart apache2
+curl -i -H 'Host: hub.57north.org.uk' http://127.0.0.1/api/status/current
+```
 
-## Compatibility review
+Do not serve the checkout as a document root. Restrict backend access to the proxy. Use a trusted HTTPS certificate in production (or configure Apache TLS directly). For private CAS testing, override `hub.57north.org.uk` in the workstation's hosts file to point at the proxy, and trust its internal CA if applicable. Remove the override after testing.
 
-| Area | Runtime repair |
-| --- | --- |
-| Flask and Jinja | Use the current Jinja and MarkupSafe APIs, replace template `iteritems()`, and serialize SQLite status history rows as JSON arrays. Flask debug mode is no longer forced on. |
-| SQLite and dates | Keep the existing schema, supply the required `remote` column when approving applicants, fix historical status queries, and retain integer year arithmetic across January. |
-| Text and binary data | Rotate closing messages as UTF-8 text. Render membership graphs into a byte buffer and convert their Base64 to ASCII for HTML. |
-| CAS | Keep the Keycloak realm and callback using python-cas's CAS v2 client. The configured base URL resolves to sibling `login` and `serviceValidate` endpoints. Malformed XML and request failures return to login. [python-cas client source](https://github.com/python-cas/python-cas/blob/master/cas.py) |
-| LDAP | Bind with text settings, escape the username as a DN component, and pass a list of UTF-8 byte values to the group modification. |
-| MQTT | Select Paho's version 2 callbacks and wait for a successful subscription before sending the existing MQTT v5 command. Match the acknowledgement in bytes and release the connection after each call. [Paho callback migration](https://eclipse.dev/paho/files/paho.mqtt.python/html/migrations.html) |
-| Cryptography | Flask continues to sign sessions. Newly generated door credentials use Python's `secrets` with the existing formats. MQTT uses Paho TLS. No application code uses GnuPG, Python's removed `crypt` module, or the third-party `cryptography` package. The old WSGI `GNUPGHOME` override was removed. |
+## Operations
 
-## Offline verification
+```sh
+sudo systemctl stop apache2
+sudo systemctl start apache2
+sudo systemctl restart apache2  # Reload code and configuration
+sudo tail -f /var/log/apache2/hackhub-error.log
+```
+
+From the checkout, run offline tests with synthetic data:
 
 ```sh
 .venv/bin/python -B -W ignore::ResourceWarning -m unittest discover -s tests -v
 ```
 
-The suite installs synthetic settings before loading WSGI, blocks Python
-socket connections and DNS, and uses a disposable SQLite database and message
-file. It exercises the real CAS client with a synthetic HTTP response and
-doubles for LDAP and MQTT network operations. It also checks Flask sessions,
-status APIs, membership pages, PNG rendering, approval, and door-code routes.
+For updates: back up the database, stop Apache, `git pull --ff-only` to a reviewed revision, update dependencies, run tests and `apache2ctl configtest`, then start Apache. Record the deployed commit.
 
-The suite was run on CPython 3.13 with Flask 3.1, Matplotlib 3.10, python-cas
-1.6, and Paho 2.1 on a Debian testing host. The installed LDAP extension on that
-host targets Python 3.14 and 3.15. DN escaping was checked separately on Python
-3.14 with the installed library. Apache worker startup and live Keycloak,
-LDAP, MQTT and SMS interoperability were outside the offline run.
+Scheduled closing (changes live space status; run from cron at the required time as `hackhub`):
 
-Existing issues identified during review include the balance route's missing
-template and unimplemented POST, and the bank-payment route's reference to a
-missing `Member.add_bank_payment` method. Approval still commits the SQLite
-changes before updating LDAP. Legacy SQLite callers that rely on garbage
-collection can emit `ResourceWarning` under Python 3.13. The test command
-suppresses that warning so route failures remain visible.
+```sh
+/opt/hackhub/development/.venv/bin/python /opt/hackhub/development/close_space.py
+```
+
+## Backups
+
+Back up the database somewhere encrypted; this is a source of PII if leaked.
+
+```sh
+sudo install -d -o hackhub -g hackhub -m 700 /home/hackhub/backups
+sudo -u hackhub sh -c 'umask 077; sqlite3 /home/hackhub/hackhub.db ".backup /home/hackhub/backups/hackhub-$(date +%Y%m%d-%H%M%S).db"'
+```
+
+Verify with `PRAGMA integrity_check;`. Retain protected off-host copies of the database, `msgs.txt`, `/etc/hackhub/`, Apache/proxy configuration and scheduled jobs. Record dependency versions and Git revision. Do not commit secrets or member data.
+
+## Known issues
+
+- Membership termination/reinstatement needs an administrative workflow; audit access revocation across all door mechanisms.
+- Audit admin route authorisation (including balance), CSRF, state-changing GETs, session cookies and public APIs.
+- Invalidate old door credentials and rotate exposed secrets before public deployment. Redact CAS tickets, status tokens and door codes from Apache/proxy logs.
+- LDAP approval commits SQLite before the directory update; direct LDAP integration is a candidate for removal.
+- Balance template/POST and `Member.add_bank_payment` are incomplete.
+- Some SQLite callers emit `ResourceWarning`.
+
+Verified on Debian 13: six offline compatibility tests, restored SQLite database, Apache, live CAS and MQTT. Live LDAP approval and SMS delivery remain unverified.
