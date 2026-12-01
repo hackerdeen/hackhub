@@ -12,7 +12,7 @@ def webapi_statuses_home():
 
 @app.route('/api/statuses/<start>', methods=['GET'])
 def webapi_statuses_block(start):
-    return jsonify({'result': StatusTable(start).status})
+    return jsonify({'result': [tuple(row) for row in StatusTable(start).status]})
 
 @app.route("/api/status")
 def webapi_status_home():
@@ -22,7 +22,11 @@ def webapi_status_home():
 def webapi_status(theid):
     if theid == "current":
         theid = -1
-    return jsonify({'result': Status(theid).status})
+    try:
+        status = Status(theid).status
+    except LookupError:
+        abort(404)
+    return jsonify({'result': status})
 
 #@app.route("/api/status/update", methods=['POST'])
 #def webapi_status_update():
@@ -43,8 +47,8 @@ def api_testing():
 @app.route("/api/wisdom")
 def api_wisdom():
     url = "http://idea.bodaegl.com/cah.json"
-    response = urllib.request.urlopen(url)
-    data = json.loads(response.read())
+    with urllib.request.urlopen(url, timeout=5) as response:
+        data = json.load(response)
     return jsonify(data)
 
 def close_space(who):

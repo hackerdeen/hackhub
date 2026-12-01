@@ -1,43 +1,43 @@
+from threading import Event
 
-from paho import mqtt
-import paho.mqtt.client as paho
-from random import randrange
-from functools import partial
-from time import sleep
-import hackhub
+import paho.mqtt.client as mqtt
 
-unlock_done = False
+import settings
 
-def on_msg(msg_id, c, ud, msg):
-    global unlock_done
-    m = msg.payload.decode("utf-8")
-    if "ACK" in m:
-        unlock_done = True
 
 def unlock(user=None):
-    global unlock_done
-    unlock_done = False
-    c = paho.Client(client_id="hackhub", userdata=None, protocol=paho.MQTTv5)
-    c.username_pw_set(hackhub.MQTT_BROKER_USER, hackhub.MQTT_BROKER_PW)
-    msg_id = randrange(int(1e9))
+    acknowledged = Event()
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                         client_id="hackhub", protocol=mqtt.MQTTv5)
+    client.username_pw_set(settings.MQTT_BROKER_USER, settings.MQTT_BROKER_PW)
+    client.tls_set()
 
-    c.on_message = partial(on_msg, msg_id)
-    c.tls_set()
-    c.connect(hackhub.MQTT_BROKER, hackhub.MQTT_BROKER_PORT)
-    c.subscribe("cmd")
+    def on_connect(client, userdata, flags, reason_code, properties):
+        if not reason_code.is_failure:
+            client.subscribe("cmd")
 
-    c.publish("cmd", "open")
+    def on_subscribe(client, userdata, mid, reason_codes, properties):
+        if reason_codes and not reason_codes[0].is_failure:
+            client.publish("cmd", "open")
 
-    c.loop_start()
-    times = 0
-    while not unlock_done:
-        if times > 4000:
-            c.loop_stop()
-            return False, "Timeout waiting for lock to ACK command"
-        times += 1
-        sleep(0.001)
-    c.loop_stop()
-    return True, "unlocked"
+    def on_message(client, userdata, message):
+        if b"ACK" in message.payload:
+            acknowledged.set()
 
-if __name__=="__main__":
+    client.on_connect = on_connect
+    client.on_subscribe = on_subscribe
+    client.on_message = on_message
+
+    client.connect(settings.MQTT_BROKER, settings.MQTT_BROKER_PORT)
+    client.loop_start()
+    try:
+        if acknowledged.wait(timeout=4):
+            return True, "unlocked"
+        return False, "Timeout waiting for lock to ACK command"
+    finally:
+        client.disconnect()
+        client.loop_stop()
+
+
+if __name__ == "__main__":
     print(unlock())

@@ -1,5 +1,5 @@
 from flask import request, jsonify, Response, json, redirect, abort, render_template, session, json
-from hackhub import app, spaceapi, get_db, DOOR_CODE, BACK_DOOR_CODE
+from hackhub import app, spaceapi, get_db, DOOR_CODE
 from member import Member
 from status import Status, new_status
 from event import new_event, recent_events
@@ -7,7 +7,10 @@ from bank import bank
 from door_code import new_code, add_url_code, url_codes, user_url_code
 from decorators import login_required
 from casclient import client as casclient
+from xml.etree.ElementTree import ParseError
+from requests import RequestException
 from payments import membership
+from copy import deepcopy
 import datetime
 import urllib.request, urllib.parse, urllib.error
 
@@ -32,7 +35,7 @@ def the_blog():
 
 @app.route('/spaceapi')
 def spaceapi_json():
-    s = spaceapi
+    s = deepcopy(spaceapi)
     s['state'].update(Status().status)
     s['events'] = []
     for event in recent_events():
@@ -43,10 +46,10 @@ def spaceapi_json():
     s['sensors'] = {}
     membership_counts = membership()
     s['sensors']['total_member_count'] = []
-    for i in range(0,3):
+    for month, year, count in membership_counts[:3]:
         s['sensors']['total_member_count'].append({
-            'location': str(MONTHS[membership_counts[i][0] - 1]) + " " + str(membership_counts[i][1]),
-            'value': membership_counts[i][2]
+            'location': f"{MONTHS[month - 1]} {year}",
+            'value': count,
         })
     r = jsonify(s)
     r.headers['Access-Control-Allow-Origin'] = '*'
@@ -67,12 +70,14 @@ def hub_login():
 
 @app.route('/hub/login/ticket')
 def hub_login_ticket():
+    ticket = request.args.get("ticket")
+    if not ticket:
+        return redirect('/hub/login')
     try:
-        ticket = request.args["ticket"]
-        user, attributes, pgtiou = casclient.verify_ticket(ticket)
-        if not user:
-            raise Exception()
-    except:
+        user, _, _ = casclient.verify_ticket(ticket)
+    except (ValueError, RequestException, ParseError):
+        return redirect('/hub/login')
+    if not user:
         return redirect('/hub/login')
     try:
         m = Member(user)
@@ -201,7 +206,7 @@ def hub_status_update():
 @login_required
 def door():
     return render_template("unlock.html", code=user_url_code(session['username']),
-                           door_code=DOOR_CODE, back_door_code=BACK_DOOR_CODE)
+                           door_code=DOOR_CODE)
     
 from unlock import unlock
 

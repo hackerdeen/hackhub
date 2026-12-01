@@ -1,5 +1,3 @@
-from local_settings import *
-
 # Settings
 SQLITE_DB = "/home/hackhub/hackhub.db"
 CAS_SERVICE_URL = "https://hub.57north.org.uk/hub/login/ticket"
@@ -9,11 +7,19 @@ CAS_SERVICE_URL = "https://hub.57north.org.uk/hub/login/ticket"
 #LDAP_MEMBERS_GROUP_DN = "cn=members,ou=groups,dc=57north,dc=org,dc=uk"
 #LDAP_USERS_DN = "ou=users,dc=57north,dc=org,dc=uk"
 
-CAS_SERVER_URL = "https://sso.57north.org.uk/realms/master/protocol/cas/login"
+CAS_SERVER_URL = "https://sso.57north.org.uk/realms/master/protocol/cas/"
 LDAP_URI = "ldaps://sso.57north.org.uk"
 LDAP_BIND_DN = "uid=admin,ou=Administrators,dc=57north,dc=org,dc=uk"
 LDAP_MEMBERS_GROUP_DN = "cn=Members,ou=Groups,dc=57north,dc=org,dc=uk"
 LDAP_USERS_DN = "ou=Users,dc=57north,dc=org,dc=uk"
+
+EMAIL_LIST_PATH = None
+DOOR_CODE = None
+status_api_secrets = {}
+MESSAGES_FILE = "msgs.txt"
+
+# Deployment settings can override these defaults.
+from local_settings import *
 
 # This is used as the basis for the SpaceAPI
 spaceapi = {

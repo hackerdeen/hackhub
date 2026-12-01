@@ -1,4 +1,7 @@
-from flask import request, jsonify
+from base64 import b64encode
+from io import BytesIO
+
+from flask import jsonify
 from hackhub import app
 import settings
 #
@@ -12,12 +15,7 @@ def api_membership():
 @app.route("/api/membership/graph", methods=['GET'])
 def api_membership_graph():
     from payments import membership
-    import matplotlib
-    import numpy as np
-    matplotlib.use("Agg")
-
-    import matplotlib.pyplot as plt
-    from io import StringIO
+    from matplotlib import pyplot as plt
 
     page='''
 <html>
@@ -26,26 +24,26 @@ def api_membership_graph():
 </body>
 </html>
 '''
-    plt.xkcd() 
-    fig = plt.figure()
-    members = membership()
-    members.reverse()
-    counts = [x[2] for x in members]
-    dates = [str(x[1])[-2:]+"/"+str(x[0]) for x in members]
-    ax = plt.subplot(111)
-    ax.bar(list(range(len(dates))),counts,width=1)
-    ax.set_xticks(np.arange(len(dates))+.5)
-    ax.set_xticklabels(dates, rotation=90)
-    plt.xlabel('Date')
-    plt.ylabel('Members')
-    plt.subplots_adjust(bottom=0.15)
-    io = StringIO()
-    fig.savefig(io, format='png')
-    data = io.getvalue().encode('base64')
+    members = list(reversed(membership()))
+    counts = [count for month, year, count in members]
+    dates = [f"{year % 100:02}/{month}" for month, year, count in members]
+    positions = range(len(dates))
+    with plt.xkcd():
+        fig, ax = plt.subplots()
+        try:
+            ax.bar(positions, counts, width=1)
+            ax.set_xticks(positions, dates, rotation=90)
+            ax.set_xlabel('Date')
+            ax.set_ylabel('Members')
+            fig.subplots_adjust(bottom=0.15)
+            with BytesIO() as image:
+                fig.savefig(image, format='png', backend='agg')
+                data = b64encode(image.getvalue()).decode('ascii')
+        finally:
+            plt.close(fig)
 
     return page.format(data)
      
-@app.route(settings.EMAIL_LIST_PATH, methods=['GET'])
 def members_list():
     from payments import member_list
     page = ''
@@ -53,3 +51,6 @@ def members_list():
         line = name + " " + email + "\n"
         page += line
     return page
+
+if settings.EMAIL_LIST_PATH:
+    app.add_url_rule(settings.EMAIL_LIST_PATH, view_func=members_list, methods=['GET'])

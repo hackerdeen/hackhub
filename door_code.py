@@ -1,14 +1,14 @@
 from hackhub import get_db
 import time, calendar
-import random
+from secrets import choice
 import string
 
 dict = "/usr/share/dict/british-english-small"
 
 def word():
-    with open(dict) as f:
+    with open(dict, encoding="utf-8") as f:
         lines = f.readlines()
-    w = random.choice(lines).strip().upper()
+    w = choice(lines).strip().upper()
     w = w.replace("'S", "")
     return w
 
@@ -40,7 +40,7 @@ def use_code(code):
     cur.close()
 
 def add_url_code(username):
-    code = ''.join([random.choice(string.ascii_lowercase+string.digits) for n in range(64)])
+    code = ''.join([choice(string.ascii_lowercase+string.digits) for n in range(64)])
     db = get_db()
     cur = db.cursor()
     cur.execute("""SELECT code, username FROM url_codes WHERE username = ?""", (username,))

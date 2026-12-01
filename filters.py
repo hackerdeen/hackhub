@@ -1,6 +1,7 @@
 import datetime
 import re
-from jinja2 import evalcontextfilter, Markup, escape
+from jinja2 import pass_eval_context
+from markupsafe import Markup, escape
 
 def ts2readable(ts):
     if ts:
@@ -11,10 +12,11 @@ def ts2readable(ts):
 
 _paragraph_re = re.compile(r'(?:\r\n|\r|\n){2,}')
 
-@evalcontextfilter
+@pass_eval_context
 def nl2br(eval_ctx, value):
+    text = escape(value)
     result = '\n\n'.join('<p>%s</p>' % p.replace('\n', '<br>\n')
-                          for p in _paragraph_re.split(escape(value)))
+                          for p in _paragraph_re.split(text))
     if eval_ctx.autoescape:
         result = Markup(result)
     return result

@@ -6,7 +6,6 @@ import settings
 import datetime, time
 from decorators import login_required, admin_required
 from find_gaps import find_gaps
-import ldap
 
 @app.route('/hub/admin')
 @admin_required
@@ -92,7 +91,6 @@ def admin_applications():
             FROM application WHERE accepted=0 AND ignored=0 ORDER BY id DESC""")
         applications = cur.fetchall()
         cur.close()
-        print(applications)
         return render_template('admin_applications.html', applications=applications)
     else:
         id = int(request.form['id'])
@@ -115,11 +113,18 @@ def admin_applications():
         db.commit()
         cur.close()
 
-        l = ldap.initialize(settings.LDAP_URI)
-        l.simple_bind_s(settings.LDAP_BIND_DN, settings.LDAP_PASSWORD)
-        l.modify_s(settings.LDAP_MEMBERS_GROUP_DN, [
-            (ldap.MOD_ADD, "member", "uid="+username.encode("ascii", "ignore")+","+settings.LDAP_USERS_DN),
-        ])
+        import ldap
+        from ldap.dn import escape_dn_chars
+
+        connection = ldap.initialize(settings.LDAP_URI)
+        try:
+            connection.simple_bind_s(settings.LDAP_BIND_DN, settings.LDAP_PASSWORD)
+            user_dn = f"uid={escape_dn_chars(username)},{settings.LDAP_USERS_DN}"
+            connection.modify_s(settings.LDAP_MEMBERS_GROUP_DN, [
+                (ldap.MOD_ADD, "member", [user_dn.encode("utf-8")]),
+            ])
+        finally:
+            connection.unbind_s()
 
         return redirect('/hub/admin')
 

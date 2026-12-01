@@ -87,7 +87,7 @@ class Member:
         payments = ["%4d/%02d"%(p[0], p[1]) for p in self.get_payments()]
         for m in range(1,num_months+1):
             month = (t.month-m)%12+1
-            year = t.year+(t.month-m)/12
+            year = t.year+(t.month-m)//12
             month_str = "%4d/%02d"%(year, month)
             if month_str in payments:
                 res.append((year, month, month_str, "paid"))
@@ -166,9 +166,9 @@ def new_member(username, details):
     db = hackhub.get_db()
     cur = db.cursor()
     cur.execute("""insert into member (username, realname,
-        nickname, email, address, key, adm) values (?, ?, ?, ?, ?, ?, ?)""",
+        nickname, email, address, key, adm, remote) values (?, ?, ?, ?, ?, ?, ?, ?)""",
         (username, details['realname'], details['nickname'], details['email'],
-        details['address'], details['key'], details['adm']))
+        details['address'], details['key'], details['adm'], details.get('remote', 0)))
     db.commit()
     cur.close()
     try:

@@ -1,7 +1,13 @@
+if __name__ == "__main__":
+    from hackhub import app
+    app.run()
+    raise SystemExit
 
 from settings import *
 
 import sqlite3
+from pathlib import Path
+from contextlib import closing
 
 # Data storage helpers
 def get_db():
@@ -11,17 +17,22 @@ def get_db():
     return db
 
 def init_db():
-    with open("schema.sql") as f:
-        db = get_db()
-        cur = db.cursor()
-        cur.executescript(f.read())
+    schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+    # schema.sql resets tables, so only initialize a new database file.
+    with open(SQLITE_DB, "xb"):
+        pass
+    try:
+        with closing(get_db()) as db:
+            db.executescript(schema)
+    except Exception:
+        Path(SQLITE_DB).unlink()
+        raise
         
 # Web API
 
 from flask import Flask
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
-app.debug = True
 
 from api_member import *
 from api_status import *
@@ -35,7 +46,3 @@ from filters import *
 
 app.jinja_env.filters['ts2readable'] = ts2readable
 app.jinja_env.filters['nl2br'] = nl2br
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0")
-    
