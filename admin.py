@@ -3,7 +3,7 @@ from collections import defaultdict
 from contextlib import closing
 from hackhub import app, get_db, write_transaction
 from member import Member, all_member, active_members, change_membership
-from keycloak import user_profile
+from keycloak import user_classification, user_profile
 from status import Status, new_status
 import settings
 import datetime, time
@@ -59,11 +59,18 @@ def admin_bank_payment():
 @app.route('/hub/admin/profile', methods=['GET', 'POST'])
 @admin_required
 def admin_profile():
-    user = Member(session['username'])
     if request.method == 'GET':
-        return render_template('admin_profile_edit.html', profile=Member(request.args['u']).get_profile())
+        username = request.args['u']
+        with closing(get_db()) as db:
+            identity = db.execute("SELECT oidc_issuer, oidc_subject FROM member WHERE username=?",
+                                  (username,)).fetchone()
+        classification = None
+        if identity and identity['oidc_issuer'] == settings.OIDC_ISSUER and identity['oidc_subject']:
+            classification = user_classification(identity['oidc_subject'])
+        return render_template('admin_profile_edit.html', profile=Member(username).get_profile(),
+                               classification=classification)
     elif request.method == 'POST':
-        updatable = ['realname', 'nickname', 'email', 'twitter', 'irc', 'github', 'address', 'key', 'remote']
+        updatable = ['realname', 'nickname', 'email', 'twitter', 'irc', 'github', 'address', 'key']
         update = {}
         for x in request.form:
             if x in updatable:

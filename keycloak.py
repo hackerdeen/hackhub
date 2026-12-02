@@ -5,8 +5,7 @@ import requests
 import settings
 
 
-def user_profile(subject):
-    """Read a user by Keycloak ID. Return None when the profile is unavailable."""
+def _user_data(subject, suffix=''):
     client_id = getattr(settings, 'KEYCLOAK_SERVICE_CLIENT_ID', '')
     secret = getattr(settings, 'KEYCLOAK_SERVICE_CLIENT_SECRET', '')
     issuer = settings.OIDC_ISSUER
@@ -27,18 +26,44 @@ def user_profile(subject):
         if not isinstance(access_token, str) or not access_token:
             return None
         response = requests.get(
-            f'{base}/admin/realms/{realm}/users/{quote(subject, safe="")}',
+            f'{base}/admin/realms/{realm}/users/{quote(subject, safe="")}{suffix}',
             headers={'Authorization': f'Bearer {access_token}'},
             timeout=5, allow_redirects=False,
         )
         if response.status_code != 200:
             return None
-        user = response.json()
-        if not isinstance(user, dict) or user.get('id') != subject:
-            return None
+        return response.json()
     except (requests.RequestException, ValueError, KeyError, TypeError):
         return None
 
+
+def membership_classification(roles):
+    if 'remote' in roles:
+        return 'remote'
+    if 'member' in roles:
+        return 'standard'
+    return None
+
+
+def user_classification(subject):
+    client_uuid = settings.KEYCLOAK_OIDC_CLIENT_UUID
+    if not client_uuid or client_uuid in ('.', '..'):
+        return None
+    roles = _user_data(subject, f'/role-mappings/clients/{quote(client_uuid, safe="")}/composite')
+    if not isinstance(roles, list) or not all(
+        isinstance(role, dict) and isinstance(role.get('name'), str)
+        and role.get('clientRole') is True and role.get('containerId') == client_uuid
+        for role in roles
+    ):
+        return None
+    return membership_classification({role['name'] for role in roles})
+
+
+def user_profile(subject):
+    """Read a user by Keycloak ID. Return None when the profile is unavailable."""
+    user = _user_data(subject)
+    if not isinstance(user, dict) or user.get('id') != subject:
+        return None
     attributes = user.get('attributes')
 
     def attribute(name):

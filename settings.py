@@ -14,6 +14,8 @@ EMAIL_LIST_PATH = None
 DOOR_CODE = None
 status_api_secrets = {}
 MESSAGES_FILE = "msgs.txt"
+KEYCLOAK_OIDC_CLIENT_UUID = ""
+MONTHLY_SUBSCRIPTION_RATES = {"standard": "20.00", "remote": "2.50"}
 
 # Deployment settings can override these defaults.
 from local_settings import *

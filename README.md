@@ -93,6 +93,18 @@ legal name, email, postal address and payment reference. Members edit their
 personal details in the Keycloak Account Console. Standing order instructions
 use the Keycloak payment reference.
 
+The `member` client role establishes standard membership for subscription
+purposes and `remote` selects the reduced rate. Refresh the classification by
+signing in again when the access token expires. Configure the monthly GBP
+rates in `MONTHLY_SUBSCRIPTION_RATES` (£20.00 standard and £2.50 remote minimum
+by default). Article 16 makes remote membership available to adults living
+more than 80 km in a straight line from Mercat Cross, Aberdeen.
+
+For director profile views, set `KEYCLOAK_OIDC_CLIENT_UUID` to the internal ID
+of `hackhub-dev`. The service account needs read access to the user's effective
+client roles, including group-inherited roles. A missing classification
+withholds standing order instructions.
+
 Back up an existing database and run the identity migration before restarting Apache.
 
 ```sh

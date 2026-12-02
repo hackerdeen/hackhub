@@ -8,3 +8,5 @@ OIDC_CALLBACK_URL = "https://hackhub.fenden.uk/hub/login/callback"
 OIDC_LOGOUT_REDIRECT_URL = "https://hackhub.fenden.uk/"
 KEYCLOAK_SERVICE_CLIENT_ID = "hackhub-service"
 KEYCLOAK_SERVICE_CLIENT_SECRET = "" # Separate read-only Admin API client secret
+KEYCLOAK_OIDC_CLIENT_UUID = "" # Internal ID of hackhub-dev, used for effective client roles
+MONTHLY_SUBSCRIPTION_RATES = {"standard": "20.00", "remote": "2.50"} # GBP per month

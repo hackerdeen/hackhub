@@ -99,9 +99,6 @@ class Member:
     def is_keyholder(self):
         return self.profile['key']
 
-    def is_remote(self):
-        return self.profile['remote']
-    
     def update_profile(self, details):
         for key in list(details.keys()):
             if key in Member.schema:

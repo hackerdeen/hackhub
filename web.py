@@ -1,7 +1,7 @@
 from flask import request, jsonify, Response, json, redirect, abort, render_template, session, json
 from hackhub import app, spaceapi, get_db, write_transaction, DOOR_CODE
 from member import Member, is_active_member
-from keycloak import user_profile
+from keycloak import membership_classification, user_profile
 from status import Status, new_status
 from event import new_event, recent_events
 from bank import bank
@@ -15,7 +15,7 @@ from joserfc.jwk import KeySet
 from requests import RequestException
 from settings import (
     OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_CALLBACK_URL,
-    OIDC_LOGOUT_REDIRECT_URL,
+    OIDC_LOGOUT_REDIRECT_URL, MONTHLY_SUBSCRIPTION_RATES,
 )
 from payments import membership
 from contextlib import closing
@@ -39,7 +39,7 @@ oidc = OAuth(app).register(
     },
 )
 
-def director_expiry(access_token, subject):
+def validated_access_claims(access_token, subject):
     if not isinstance(access_token, str) or not subject:
         return None
     try:
@@ -59,15 +59,34 @@ def director_expiry(access_token, subject):
         ).validate(claims)
     except (JoseError, RequestException, ValueError):
         return None
+    return claims
 
+
+def record_access_roles(claims):
+    if claims is None:
+        return None
     resources = claims.get('resource_access')
     client = resources.get(OIDC_CLIENT_ID) if isinstance(resources, dict) else None
     roles = client.get('roles') if isinstance(client, dict) else None
-    if isinstance(roles, list) and all(isinstance(role, str) for role in roles) and 'director' in roles:
+    if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+        return None
+
+    classification = membership_classification(roles)
+    if classification and claims['exp'] > time():
+        session['membership_classification'] = classification
+        session['membership_classification_until'] = claims['exp']
+    if 'director' in roles:
         # Obtain a fresh grant through Keycloak after at most five minutes.
         expires = min(claims['exp'], claims['iat'] + 300)
         if expires > time():
+            session['director_until'] = expires
             return expires
+    return None
+
+
+def current_membership_classification():
+    if session.get('membership_classification_until', 0) > time():
+        return session.get('membership_classification')
     return None
 
 MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
@@ -154,9 +173,7 @@ def hub_login_callback():
             (OIDC_ISSUER, subject),
         ).fetchone()
     session.clear()
-    expires = director_expiry(token.get('access_token'), subject)
-    if expires is not None:
-        session['director_until'] = expires
+    director_until = record_access_roles(validated_access_claims(token.get('access_token'), subject))
     if member is not None:
         session['username'] = member['username']
         session['oidc_issuer'] = OIDC_ISSUER
@@ -167,7 +184,7 @@ def hub_login_callback():
     username = identity.get('preferred_username')
     if isinstance(username, str) and username.strip():
         session['application_username'] = username
-    if expires is not None:
+    if director_until is not None:
         return redirect('/hub/admin/identity')
     return redirect('/hub/apply-for-membership')
 
@@ -234,11 +251,14 @@ def hub_apply_for_membership():
 @app.route('/hub/profile')
 @login_required
 def hub_profile():
+    classification = current_membership_classification()
     return render_template(
         'profile.html',
         member=Member(session['username']),
         profile=user_profile(session['oidc_subject']),
         account_url=f'{OIDC_ISSUER}/account/',
+        classification=classification,
+        monthly_rate=MONTHLY_SUBSCRIPTION_RATES.get(classification),
         status=Status().status,
     )
 
@@ -369,15 +389,19 @@ def gen_url_code():
 @app.route('/hub/so_form')
 @login_required
 def so_form():
-    profile = user_profile(session['oidc_subject'])
-    return render_template("standing_order.html", bank=bank,
-                           payment_reference=profile and profile['payment_reference'].strip())
+    return render_standing_order('standing_order.html')
 
 
 @app.route('/hub/setup_payment')
 @login_required
 def setup_payment():
-    profile = user_profile(session['oidc_subject'])
-    return render_template("setup_payment.html", bank=bank,
+    return render_standing_order('setup_payment.html')
+
+
+def render_standing_order(template):
+    classification = current_membership_classification()
+    rate = MONTHLY_SUBSCRIPTION_RATES.get(classification)
+    profile = user_profile(session['oidc_subject']) if rate else None
+    return render_template(template, bank=bank, classification=classification, monthly_rate=rate,
                            payment_reference=profile and profile['payment_reference'].strip())
 

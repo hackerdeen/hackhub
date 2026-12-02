@@ -85,9 +85,12 @@ class Python3CompatibilityTest(unittest.TestCase):
                        (today.month, today.year))
             db.commit()
 
-    def sign_in(self, director=False):
+    def sign_in(self, director=False, classification=None):
         with self.client.session_transaction() as session:
             session.update(username='fixture', oidc_issuer=ISSUER, oidc_subject=SUBJECT)
+            if classification:
+                session['membership_classification'] = classification
+                session['membership_classification_until'] = datetime.now(timezone.utc).timestamp() + 300
             if director:
                 session['director_until'] = datetime.now(timezone.utc).timestamp() + 300
 
@@ -387,9 +390,9 @@ class Python3CompatibilityTest(unittest.TestCase):
     def test_read_only_keycloak_profile(self):
         from requests import Timeout
 
-        self.sign_in(director=True)
+        self.sign_in(director=True, classification='remote')
         with closing(self.hub.get_db()) as db:
-            db.execute("UPDATE member SET key=1, remote=1 WHERE username='fixture'")
+            db.execute("UPDATE member SET key=1, remote=0 WHERE username='fixture'")
             db.commit()
         self.enterContext(patch.multiple('keycloak.settings', KEYCLOAK_SERVICE_CLIENT_ID=SERVICE_CLIENT,
                                          KEYCLOAK_SERVICE_CLIENT_SECRET=SERVICE_SECRET))
@@ -406,7 +409,7 @@ class Python3CompatibilityTest(unittest.TestCase):
             page = self.client.get('/hub/profile')
             self.assertEqual(page.status_code, 200)
             for text in ('current-username', 'Legal Name', 'kc@example.invalid', 'Keycloak street', 'SO-123',
-                         'You are a keyholder.', 'You have director access.', 'You are a remote member.'):
+                         'You are a keyholder.', 'You have director access.', 'Remote membership · £2.50 per month minimum'):
                 self.assertIn(text, page.text)
             for text in ('test@example.invalid', 'Nickname', 'IRC Handle', 'Twitter', 'Github', '/hub/profile/edit'):
                 self.assertNotIn(text, page.text)
@@ -430,13 +433,14 @@ class Python3CompatibilityTest(unittest.TestCase):
                              'test@example.invalid')
 
     def test_standing_order_uses_keycloak_payment_reference(self):
-        self.sign_in()
+        self.sign_in(classification='standard')
         for path in ('/hub/setup_payment', '/hub/so_form'):
             with self.subTest(path=path):
                 with patch('web.user_profile', return_value={'payment_reference': ' SO-123 '}) as profile:
                     page = self.client.get(path)
                     self.assertEqual(page.status_code, 200)
                     self.assertIn('SO-123', page.text)
+                    self.assertIn('£20.00', page.text)
                     self.assertNotIn('fixture', page.text)
                     profile.assert_called_once_with(SUBJECT)
                 for missing in (None, {'payment_reference': ' '}):
@@ -446,6 +450,79 @@ class Python3CompatibilityTest(unittest.TestCase):
                         self.assertIn('Your payment reference is unavailable.', page.text)
                         self.assertNotIn('fixture', page.text)
                         self.assertNotIn('Sort code', page.text)
+
+    def test_classification_uses_validated_roles_and_expires(self):
+        with closing(self.hub.get_db()) as db:
+            db.execute("UPDATE member SET remote=1 WHERE username='fixture'")
+            db.commit()
+        cases = [
+            (['member', 'remote'], None, 'Remote membership', '£2.50'),
+            (['member'], None, 'Standard membership', '£20.00'),
+            (['director'], None, None, None),
+            (['member', 'remote'], 'signature', None, None),
+        ]
+        for roles, invalid, label, rate in cases:
+            with self.subTest(roles=roles, invalid=invalid), ExitStack() as stack:
+                self.client = self.hub.app.test_client()
+                state, _ = self.oidc_provider(
+                    stack, resources={CLIENT_ID: {'roles': roles}}, invalid_access=invalid,
+                )
+                self.assertEqual(self.oidc_callback(state).location, '/hub/')
+                profile = self.client.get('/hub/profile', base_url=LOGOUT_REDIRECT)
+                if label:
+                    self.assertIn(label, profile.text)
+                with patch('web.user_profile', return_value={'payment_reference': 'SO-123'}):
+                    for path in ('/hub/setup_payment', '/hub/so_form'):
+                        page = self.client.get(path, base_url=LOGOUT_REDIRECT).text
+                        if rate:
+                            self.assertIn(rate, page)
+                            self.assertIn('SO-123', page)
+                        else:
+                            self.assertIn('Your membership classification is unavailable.', page)
+                            self.assertNotIn('SO-123', page)
+                if label:
+                    with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
+                        expires = session['membership_classification_until']
+                    with patch('web.time', return_value=expires):
+                        result = self.client.get('/hub/setup_payment', base_url=LOGOUT_REDIRECT)
+                        self.assertIn('Your membership classification is unavailable.', result.text)
+                        self.assertEqual(self.client.get('/hub/', base_url=LOGOUT_REDIRECT).status_code, 200)
+
+    def test_director_reads_effective_keycloak_roles(self):
+        self.sign_in(director=True, classification='remote')
+        path = '/hub/admin/profile?u=fixture'
+        client_uuid = '404d3839-2fe1-4c40-b305-05ca317123ff'
+        with closing(self.hub.get_db()) as db:
+            db.execute("UPDATE member SET remote=1 WHERE username='fixture'")
+            db.commit()
+        with patch.multiple('keycloak.settings', KEYCLOAK_OIDC_CLIENT_UUID=client_uuid,
+                            KEYCLOAK_SERVICE_CLIENT_ID=SERVICE_CLIENT,
+                            KEYCLOAK_SERVICE_CLIENT_SECRET=SERVICE_SECRET), patch(
+            'keycloak.requests.post', return_value=Mock(status_code=200, json=Mock(
+                return_value={'access_token': 'synthetic-service-token'},
+            )),
+        ) as post, patch('keycloak.requests.get') as get:
+            for names, label in [(['member', 'remote'], 'Remote'), (['member'], 'Standard'), ([], 'Unavailable')]:
+                get.return_value = Mock(status_code=200, json=Mock(return_value=[
+                    {'name': name, 'clientRole': True, 'containerId': client_uuid} for name in names
+                ]))
+                page = self.client.get(path)
+                self.assertIn(f'Membership classification</th><td>{label}</td>', page.text)
+                self.assertNotIn('name="remote"', page.text)
+            get.assert_called_with(
+                f'https://sso.example.invalid/admin/realms/test/users/{SUBJECT}/role-mappings/clients/{client_uuid}/composite',
+                headers={'Authorization': 'Bearer synthetic-service-token'}, timeout=5, allow_redirects=False,
+            )
+            post.assert_called_with(PROTOCOL + '/token', data={'grant_type': 'client_credentials'},
+                                    auth=(SERVICE_CLIENT, SERVICE_SECRET), timeout=5, allow_redirects=False)
+            get.return_value = Mock(status_code=403)
+            self.assertIn('Membership classification</th><td>Unavailable</td>', self.client.get(path).text)
+            csrf = self.admin_form_token(self.client, path)
+            self.assertEqual(self.client.post('/hub/admin/profile', data={
+                'username': 'fixture', 'remote': '0', 'csrf_token': csrf,
+            }).status_code, 302)
+        with closing(self.hub.get_db()) as db:
+            self.assertEqual(db.execute("SELECT remote FROM member WHERE username='fixture'").fetchone()[0], 1)
 
     def test_identity_migration_preserves_data_and_enforces_uniqueness(self):
         from sqlite3 import IntegrityError

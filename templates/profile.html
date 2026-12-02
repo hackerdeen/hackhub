@@ -17,5 +17,9 @@
 <p><a href="/hub/profile/emails">Email preferences</a></p>
 <p class="info">You are{% if not member.is_keyholder() %} <b>not</b>{% endif %} a keyholder.</p>
 {% if is_director() %}<p class="info">You have director access.</p>{% endif %}
-<p class="info">You are{% if not member.is_remote() %} <b>not</b>{% endif %} a remote member.</p>
+{% if classification %}
+<p>{{ classification|capitalize }} membership{% if monthly_rate %} · £{{ monthly_rate }} per month{% if classification == 'remote' %} minimum{% endif %}{% endif %}</p>
+{% else %}
+<p>Your membership classification is unavailable. <a href="/hub/login">Sign in again</a> to refresh it.</p>
+{% endif %}
 {% endblock %}

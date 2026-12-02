@@ -6,7 +6,7 @@
 <p>We accept payments to our bank account via standing order. Payments are recorded manually and may take time to appear in HackHub.</p>
 <p>Payments without a reference are treated as donations.</p>
 
-{% if payment_reference %}
+{% if monthly_rate and payment_reference %}
 <p>Use the payment reference below so we can match your payments to your membership.</p>
 
 <h3>Details</h3>
@@ -38,9 +38,13 @@ the handy form</a> the details you need are:</p>
 </tr>
 <tr>
   <td>Payment</td>
-  <td>£20.00 <strong>monthly</strong> on/soon after the 1st of every month</td>
+  <td>£{{ monthly_rate }}{% if classification == 'remote' %} minimum{% endif %} <strong>monthly</strong> on/soon after the 1st of every month</td>
 </tr>
 </table>
+{% elif not classification %}
+<p>Your membership classification is unavailable. <a href="/hub/login">Sign in again</a> to refresh it before setting up a standing order.</p>
+{% elif not monthly_rate %}
+<p>Your subscription rate is unavailable. Please contact a director before setting up a standing order.</p>
 {% else %}
 <p>Your payment reference is unavailable. Please contact a director before setting up a standing order.</p>
 {% endif %}
