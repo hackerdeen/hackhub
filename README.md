@@ -2,7 +2,7 @@
 
 Membership, payments, door access and space status for 57North Hacklab.
 Python 3.13 / Flask / SQLite, deployed on Debian 13 with Apache mod_wsgi.
-Authentication uses Keycloak CAS.
+Authentication uses Keycloak OpenID Connect via Authlib.
 
 ## Layout
 
@@ -27,7 +27,7 @@ Run as `hackhub`; keep the checkout read-only to the service account. `/opt/hack
 sudo apt update
 sudo apt install git apache2 libapache2-mod-wsgi-py3 ca-certificates \
     python3-venv python3-flask python3-ldap python3-paho-mqtt \
-    python3-matplotlib python3-requests python3-lxml python3-six \
+    python3-matplotlib python3-requests \
     sqlite3 wbritish-small
 
 sudo adduser --system --group --home /home/hackhub \
@@ -36,10 +36,10 @@ sudo install -d -o root -g hackhub -m 750 /etc/hackhub
 sudo install -d -o hackhub -g hackhub -m 750 /home/hackhub /home/hackhub/.cache
 sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 755 /opt/hackhub/development
 
-git clone -b modernisation https://github.com/hackerdeen/hackhub.git /opt/hackhub/development
+git clone -b modern-oidc https://github.com/hackerdeen/hackhub.git /opt/hackhub/development
 cd /opt/hackhub/development
 /usr/bin/python3 -m venv --system-site-packages .venv
-.venv/bin/python -m pip install --no-deps 'python-cas==1.6.0'
+.venv/bin/python -m pip install 'Authlib>=1.9.10,<2' 'requests>=2.32.4,<3'
 .venv/bin/python -m pip check
 ```
 
@@ -62,14 +62,27 @@ openssl rand -hex 32
 SQLITE_DB = "/home/hackhub/hackhub.db"
 MESSAGES_FILE = "/home/hackhub/msgs.txt"
 SECRET_KEY = "<generated secret>"
-CAS_SERVER_URL = "https://sso.57north.org.uk/realms/master/protocol/cas/"
-CAS_SERVICE_URL = "https://hub.57north.org.uk/hub/login/ticket"
+OIDC_ISSUER = "https://sso.57north.org.uk/realms/57north"
+OIDC_CLIENT_ID = "hackhub-dev"
+OIDC_CLIENT_SECRET = "<Keycloak client secret>"
+OIDC_CALLBACK_URL = "https://hackhub.fenden.uk/hub/login/callback"
+OIDC_LOGOUT_REDIRECT_URL = "https://hackhub.fenden.uk/"
 EMAIL_LIST_PATH = None
 status_api_secrets = {}
 DOOR_CODE = None
 ```
 
-The CAS URL is the base URL, not `/login`. Register the exact callback in Keycloak.
+In the `57north` realm, enable client authentication and Standard Flow for
+`hackhub-dev`. Use client secret authentication and require PKCE with `S256`.
+Register `OIDC_CALLBACK_URL` under Valid Redirect URIs and
+`OIDC_LOGOUT_REDIRECT_URL` under Valid Post Logout Redirect URIs. HackHub uses
+issuer discovery and requests `openid profile email`. Keycloak may prompt
+the user to confirm logout.
+
+For this isolated development deployment, the validated ID token's
+`preferred_username` must match the existing SQLite member username. Accounts
+without a matching member can apply for membership. Generate a fresh
+`SECRET_KEY` when switching this deployment to OIDC to expire existing sessions.
 
 | Integration | Settings |
 |---|---|
@@ -97,7 +110,7 @@ For a **new database only**, with `SQLITE_DB` pointing to a nonexistent file:
 sudo -u hackhub .venv/bin/python -c 'from hackhub import init_db, new_status; init_db(); new_status(0, "Space closed", "hackhub")'
 ```
 
-Seed an initial administrator in the new database (`member.adm = 1`, username matching CAS). Never initialise a restored database.
+Seed an initial administrator in the new database (`member.adm = 1`, username matching the OIDC `preferred_username`). Never initialise a restored database.
 
 ## Apache
 
@@ -105,7 +118,7 @@ Seed an initial administrator in the new database (`member.adm = 1`, username ma
 
 ```apache
 <VirtualHost *:80>
-    ServerName hub.57north.org.uk
+    ServerName hackhub.fenden.uk
     WSGIDaemonProcess hackhub user=hackhub group=hackhub \
         python-home=/opt/hackhub/development/.venv \
         python-path=/opt/hackhub/development
@@ -126,10 +139,10 @@ sudo a2ensite hackhub
 sudo a2dissite 000-default
 sudo apache2ctl configtest
 sudo systemctl restart apache2
-curl -i -H 'Host: hub.57north.org.uk' http://127.0.0.1/api/status/current
+curl -i -H 'Host: hackhub.fenden.uk' http://127.0.0.1/api/status/current
 ```
 
-Do not serve the checkout as a document root. Restrict backend access to the proxy. Use a trusted HTTPS certificate in production (or configure Apache TLS directly). For private CAS testing, override `hub.57north.org.uk` in the workstation's hosts file to point at the proxy, and trust its internal CA if applicable. Remove the override after testing.
+Do not serve the checkout as a document root. Restrict backend access to the proxy. Use a trusted HTTPS certificate in production (or configure Apache TLS directly). For private OIDC testing, override `hackhub.fenden.uk` in the workstation's hosts file to point at the proxy, and trust its internal CA if applicable. Remove the override after testing.
 
 ## Operations
 
@@ -169,9 +182,9 @@ Verify with `PRAGMA integrity_check;`. Retain protected off-host copies of the d
 
 - Membership termination/reinstatement needs an administrative workflow; audit access revocation across all door mechanisms.
 - Audit admin route authorisation (including balance), CSRF, state-changing GETs, session cookies and public APIs.
-- Invalidate old door credentials and rotate exposed secrets before public deployment. Redact CAS tickets, status tokens and door codes from Apache/proxy logs.
+- Invalidate old door credentials and rotate exposed secrets before public deployment. Redact OIDC callback query strings, status tokens and door codes from Apache/proxy logs.
 - LDAP approval commits SQLite before the directory update; direct LDAP integration is a candidate for removal.
 - Balance template/POST and `Member.add_bank_payment` are incomplete.
 - Some SQLite callers emit `ResourceWarning`.
 
-Verified on Debian 13: six offline compatibility tests, restored SQLite database, Apache, live CAS and MQTT. Live LDAP approval and SMS delivery remain unverified.
+Previous Debian 13 deployment checks covered a restored SQLite database, Apache and MQTT. The offline suite uses synthetic OIDC responses. Live LDAP approval and SMS delivery remain unverified.

@@ -6,13 +6,33 @@ from event import new_event, recent_events
 from bank import bank
 from door_code import new_code, add_url_code, url_codes, user_url_code
 from decorators import login_required
-from casclient import client as casclient
-from xml.etree.ElementTree import ParseError
+from authlib.common.urls import add_params_to_uri
+from authlib.integrations.flask_client import OAuth, OAuthError
+from joserfc.errors import JoseError
 from requests import RequestException
+from settings import (
+    OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_CALLBACK_URL,
+    OIDC_LOGOUT_REDIRECT_URL,
+)
 from payments import membership
+from contextlib import closing
 from copy import deepcopy
 import datetime
 import urllib.request, urllib.parse, urllib.error
+
+app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE='Lax')
+oidc = OAuth(app).register(
+    'keycloak',
+    client_id=OIDC_CLIENT_ID,
+    client_secret=OIDC_CLIENT_SECRET,
+    server_metadata_url=f'{OIDC_ISSUER}/.well-known/openid-configuration',
+    client_kwargs={
+        'scope': 'openid profile email',
+        'code_challenge_method': 'S256',
+        'token_endpoint_auth_method': 'client_secret_basic',
+        'default_timeout': 10,
+    },
+)
 
 MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
           'August', 'September', 'October', 'November', 'December']
@@ -66,22 +86,35 @@ def hub_home():
 
 @app.route('/hub/login')
 def hub_login():
-    return redirect(casclient.get_login_url())
+    try:
+        return oidc.authorize_redirect(OIDC_CALLBACK_URL)
+    except (OAuthError, RequestException, ValueError):
+        abort(502, 'Unable to start sign-in with the identity provider.')
 
-@app.route('/hub/login/ticket')
-def hub_login_ticket():
-    ticket = request.args.get("ticket")
-    if not ticket:
+@app.route('/hub/login/callback')
+def hub_login_callback():
+    if not request.args.get('code'):
         return redirect('/hub/login')
     try:
-        user, _, _ = casclient.verify_ticket(ticket)
-    except (ValueError, RequestException, ParseError):
+        token = oidc.authorize_access_token(
+            claims_options={
+                'iss': {'value': OIDC_ISSUER},
+                'aud': {'values': [OIDC_CLIENT_ID]},
+            },
+            leeway=0,
+        )
+    except (OAuthError, JoseError, RequestException, ValueError):
         return redirect('/hub/login')
-    if not user:
+    if not token.get('id_token'):
         return redirect('/hub/login')
-    try:
-        m = Member(user)
-    except:
+    user = token.get('userinfo', {}).get('preferred_username')
+    if not isinstance(user, str) or not user.strip():
+        return redirect('/hub/login')
+
+    with closing(get_db()) as db:
+        member = db.execute('SELECT 1 FROM member WHERE username=?', (user,)).fetchone()
+    session.clear()
+    if member is None:
         session['application_username'] = user
         return redirect('/hub/apply-for-membership')
     session['username'] = user
@@ -90,7 +123,16 @@ def hub_login_ticket():
 @app.route('/hub/logout')
 def hub_logout():
     session.clear()
-    return redirect('/')
+    try:
+        endpoint = oidc.load_server_metadata().get('end_session_endpoint')
+    except (RequestException, ValueError):
+        endpoint = None
+    if not endpoint:
+        return redirect('/')
+    return redirect(add_params_to_uri(endpoint, {
+        'client_id': OIDC_CLIENT_ID,
+        'post_logout_redirect_uri': OIDC_LOGOUT_REDIRECT_URL,
+    }))
 
 @app.route('/hub/apply-for-membership', methods=['GET', 'POST'])
 def hub_apply_for_membership():

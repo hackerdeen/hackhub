@@ -1,7 +1,9 @@
 import base64
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import date, datetime, timezone
+from hashlib import sha256
 from io import BytesIO
+import json
 import os
 import logging
 from pathlib import Path
@@ -12,6 +14,18 @@ from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from joserfc import jwt
+from joserfc.jwk import RSAKey
+from requests import Response
+
+ISSUER = 'https://sso.example.invalid/realms/test'
+CLIENT_ID = 'fixture-client'
+CLIENT_SECRET = 'synthetic-client-secret'
+CALLBACK = 'https://hub.example.invalid/hub/login/callback'
+LOGOUT_REDIRECT = 'https://hub.example.invalid/'
+PROTOCOL = ISSUER + '/protocol/openid-connect'
 
 
 class Python3CompatibilityTest(unittest.TestCase):
@@ -25,8 +39,11 @@ class Python3CompatibilityTest(unittest.TestCase):
         config.SECRET_KEY = 'synthetic-session-signing-key'
         config.EMAIL_LIST_PATH = '/synthetic-email-list'
         config.status_api_secrets = {'synthetic-token': 'synthetic-bot'}
-        config.CAS_SERVER_URL = 'https://sso.example.invalid/realms/test/protocol/cas/'
-        config.CAS_SERVICE_URL = 'https://hub.example.invalid/hub/login/ticket'
+        config.OIDC_ISSUER = ISSUER
+        config.OIDC_CLIENT_ID = CLIENT_ID
+        config.OIDC_CLIENT_SECRET = CLIENT_SECRET
+        config.OIDC_CALLBACK_URL = CALLBACK
+        config.OIDC_LOGOUT_REDIRECT_URL = LOGOUT_REDIRECT
         config.LDAP_URI = 'ldaps://ldap.example.invalid'
         config.LDAP_BIND_DN = 'uid=fixture,dc=example'
         config.LDAP_PASSWORD = 'synthetic-bind-password'
@@ -116,23 +133,147 @@ class Python3CompatibilityTest(unittest.TestCase):
             history = Member('fixture').payment_history(2)
         self.assertEqual([row[:2] for row in history], [(2025, 1), (2024, 12)])
 
-    def test_cas_and_ldap_approval(self):
-        from casclient import client as cas
-        from urllib.parse import urlparse
+    def oidc_provider(self, stack, username='fixture', invalid=None):
+        from web import oidc
 
-        login = self.client.get('/hub/login')
-        self.assertEqual(urlparse(login.location).path, '/realms/test/protocol/cas/login')
-        xml = b'''<cas:serviceResponse xmlns:cas="http://www.yale.edu/tp/cas">
-          <cas:authenticationSuccess><cas:user>fixture</cas:user></cas:authenticationSuccess>
-          </cas:serviceResponse>'''
-        with patch.object(cas.session, 'get', return_value=Mock(status_code=200, content=xml)) as get:
-            self.assertEqual(self.client.get('/hub/login/ticket?ticket=synthetic').location, '/hub/')
-        self.assertEqual(get.call_args.args[0],
-                         'https://sso.example.invalid/realms/test/protocol/cas/serviceValidate')
-        self.assertTrue(get.call_args.kwargs['verify'])
-        with patch.object(cas.session, 'get', return_value=Mock(status_code=200, content=b'invalid')):
-            self.assertEqual(self.client.get('/hub/login/ticket?ticket=invalid').location, '/hub/login')
+        key = RSAKey.generate_key(2048, parameters={'kid': 'fixture'})
+        signing_key = RSAKey.generate_key(2048, parameters={'kid': 'fixture'}) if invalid == 'signature' else key
+        discovery = {
+            'issuer': ISSUER,
+            'authorization_endpoint': PROTOCOL + '/auth',
+            'token_endpoint': PROTOCOL + '/token',
+            'jwks_uri': PROTOCOL + '/certs',
+            'end_session_endpoint': PROTOCOL + '/logout',
+            'id_token_signing_alg_values_supported': ['RS256'],
+        }
+        authorization = {}
 
+        def send(request, **kwargs):
+            if request.url == ISSUER + '/.well-known/openid-configuration':
+                self.assertEqual(request.method, 'GET')
+                body = discovery
+            elif request.url == discovery['jwks_uri']:
+                self.assertEqual(request.method, 'GET')
+                body = {'keys': [key.as_dict(private=False)]}
+            else:
+                self.assertEqual(request.url, discovery['token_endpoint'])
+                self.assertEqual(request.method, 'POST')
+                auth = base64.b64encode(f'{CLIENT_ID}:{CLIENT_SECRET}'.encode()).decode()
+                self.assertEqual(request.headers['Authorization'], f'Basic {auth}')
+                form = parse_qs(request.body)
+                self.assertEqual(form['code'], ['synthetic-code'])
+                self.assertEqual(form['redirect_uri'], [CALLBACK])
+                self.assertEqual(form['grant_type'], ['authorization_code'])
+                verifier = form['code_verifier'][0].encode()
+                challenge = base64.urlsafe_b64encode(sha256(verifier).digest()).decode().rstrip('=')
+                self.assertEqual(authorization['code_challenge'], [challenge])
+                now = int(datetime.now(timezone.utc).timestamp())
+                claims = {
+                    'iss': ISSUER,
+                    'aud': CLIENT_ID,
+                    'sub': 'synthetic-subject',
+                    'iat': now - 60,
+                    'exp': now + 300,
+                    'nonce': authorization['nonce'][0],
+                    'preferred_username': username,
+                }
+                if invalid == 'issuer':
+                    claims['iss'] = 'https://wrong.example.invalid'
+                elif invalid == 'audience':
+                    claims.update(aud='wrong-client', azp=CLIENT_ID)
+                elif invalid == 'expiry':
+                    claims['exp'] = now - 1
+                elif invalid == 'nonce':
+                    claims.update(nonce='wrong-nonce', nonce_supported=False)
+                elif invalid == 'username':
+                    del claims['preferred_username']
+                body = {'access_token': 'synthetic-access-token', 'token_type': 'Bearer'}
+                if invalid == 'no ID token':
+                    body['userinfo'] = {'preferred_username': username}
+                else:
+                    body['id_token'] = jwt.encode({'alg': 'RS256', 'kid': 'fixture'}, claims, signing_key)
+            response = Response()
+            response.status_code = 200
+            response.headers['Content-Type'] = 'application/json'
+            response._content = json.dumps(body).encode()
+            return response
+
+        stack.enter_context(patch.object(oidc, 'server_metadata', {}))
+        transport = stack.enter_context(patch('requests.adapters.HTTPAdapter.send', side_effect=send))
+        login = self.client.get('/hub/login', base_url=LOGOUT_REDIRECT)
+        self.assertEqual(login.status_code, 302)
+        self.assertIn('Secure', login.headers['Set-Cookie'])
+        self.assertIn('SameSite=Lax', login.headers['Set-Cookie'])
+        url = urlsplit(login.location)
+        self.assertEqual(url._replace(query='').geturl(), discovery['authorization_endpoint'])
+        authorization.update(parse_qs(url.query))
+        self.assertEqual(authorization['response_type'], ['code'])
+        self.assertEqual(authorization['client_id'], [CLIENT_ID])
+        self.assertEqual(authorization['redirect_uri'], [CALLBACK])
+        self.assertEqual(authorization['scope'], ['openid profile email'])
+        self.assertEqual(authorization['code_challenge_method'], ['S256'])
+        self.assertTrue(authorization['nonce'][0])
+        self.assertEqual(transport.call_count, 1)
+        return authorization['state'][0], transport
+
+    def oidc_callback(self, state):
+        return self.client.get(CALLBACK, query_string={'code': 'synthetic-code', 'state': state})
+
+    def test_oidc_member_and_provider_logout(self):
+        with ExitStack() as stack:
+            state, transport = self.oidc_provider(stack)
+            self.assertEqual(self.oidc_callback(state).location, '/hub/')
+            self.assertEqual(transport.call_count, 3)
+            with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
+                self.assertEqual(dict(session), {'username': 'fixture'})
+            self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).status_code, 200)
+            with closing(self.hub.get_db()) as db:
+                db.execute("UPDATE member SET adm=0 WHERE username='fixture'")
+                db.commit()
+            self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).status_code, 403)
+            self.assertEqual(self.oidc_callback(state).location, '/hub/login')
+            self.assertEqual(transport.call_count, 3)
+
+            logout = self.client.get('/hub/logout', base_url=LOGOUT_REDIRECT)
+            url = urlsplit(logout.location)
+            self.assertEqual(url._replace(query='').geturl(), PROTOCOL + '/logout')
+            self.assertEqual(parse_qs(url.query), {
+                'client_id': [CLIENT_ID], 'post_logout_redirect_uri': [LOGOUT_REDIRECT],
+            })
+            with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
+                self.assertEqual(dict(session), {})
+            self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).location, '/hub/login')
+
+    def test_oidc_applicant(self):
+        with ExitStack() as stack:
+            state, _ = self.oidc_provider(stack, username='new-applicant')
+            with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
+                session['username'] = 'fixture'
+            self.assertEqual(self.oidc_callback(state).location, '/hub/apply-for-membership')
+            with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
+                self.assertEqual(dict(session), {'application_username': 'new-applicant'})
+            self.assertEqual(self.client.get('/hub/', base_url=LOGOUT_REDIRECT).location, '/hub/login')
+            form = {'realname': 'New Applicant', 'nickname': 'new', 'email': 'new@example.invalid', 'address': ''}
+            self.assertEqual(self.client.post('/hub/apply-for-membership', base_url=LOGOUT_REDIRECT,
+                                              data=form).status_code, 200)
+            with closing(self.hub.get_db()) as db:
+                self.assertEqual(db.execute('SELECT username FROM application').fetchone()[0], 'new-applicant')
+
+    def test_oidc_rejects_invalid_responses(self):
+        for invalid in ('state', 'signature', 'issuer', 'audience', 'expiry', 'nonce', 'username', 'no ID token'):
+            with self.subTest(invalid=invalid), ExitStack() as stack:
+                self.client = self.hub.app.test_client()
+                state, transport = self.oidc_provider(stack, invalid=invalid)
+                self.assertEqual(self.oidc_callback('wrong-state' if invalid == 'state' else state).location,
+                                 '/hub/login')
+                if invalid == 'state':
+                    self.assertEqual(transport.call_count, 1)
+                with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
+                    self.assertNotIn('username', session)
+                    self.assertNotIn('application_username', session)
+
+    def test_ldap_approval(self):
+        self.sign_in()
         with closing(self.hub.get_db()) as db:
             db.execute("""INSERT INTO application (username, realname, nickname, email, address)
                           VALUES ('élise, test', 'Élise Test', 'élise', 'app@example.invalid', '')""")
