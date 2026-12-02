@@ -1,11 +1,15 @@
 from flask import request, jsonify, Response, json, redirect, abort, render_template, session
-from hackhub import app, get_db
-from member import Member, all_member, new_member, active_members
+from collections import defaultdict
+from contextlib import closing
+from hackhub import app, get_db, write_transaction
+from member import Member, all_member, new_member, active_members, change_membership
 from status import Status, new_status
 import settings
 import datetime, time
-from decorators import admin_required
+from decorators import admin_required, admin_csrf_token
 from find_gaps import find_gaps
+
+app.jinja_env.globals['admin_csrf_token'] = admin_csrf_token
 
 @app.route('/hub/admin')
 @admin_required
@@ -159,7 +163,7 @@ def admin_behind():
     attrs = tuple(attrs)
     db = get_db()
     cur = db.cursor()
-    cur.execute("SELECT username FROM member WHERE username NOT IN (SELECT username FROM payment WHERE (month == ? AND year == ?) OR (month == ? AND year == ?) OR (month == ? AND year == ?) OR (month == ? AND year == ?)) AND username NOT IN (SELECT user FROM dismembered)", attrs)
+    cur.execute("SELECT username FROM member WHERE username NOT IN (SELECT username FROM payment WHERE (month == ? AND year == ?) OR (month == ? AND year == ?) OR (month == ? AND year == ?) OR (month == ? AND year == ?)) AND username NOT IN (SELECT user FROM dismembered WHERE date_reset IS NULL)", attrs)
     users = cur.fetchall()
     behind = []
     errors = ""
@@ -193,4 +197,31 @@ def payment_list():
 @app.route('/hub/admin/members')
 @admin_required
 def member_list():
-    return render_template('admin_member_list.html', members=[m for m in all_member() if m.is_active()])
+    history = defaultdict(list)
+    with closing(get_db()) as db:
+        for row in db.execute("SELECT * FROM dismembered ORDER BY timestamp DESC, id DESC"):
+            history[row['user']].append(row)
+        members = db.execute("SELECT username, realname, email FROM member ORDER BY username").fetchall()
+    active, former = [], []
+    for member in members:
+        periods = history[member['username']]
+        group = former if any(period['date_reset'] is None for period in periods) else active
+        group.append(member)
+    return render_template('admin_member_list.html', active=active, former=former, history=history)
+
+
+@app.route('/hub/admin/members/<action>', methods=['POST'])
+@admin_required
+def update_membership(action):
+    if action not in ('terminate', 'reinstate'):
+        abort(404)
+    username = request.form.get('username')
+    reason = request.form.get('reason', '').strip()
+    if not username or not reason:
+        abort(400, 'A member and a reason are required.')
+    with write_transaction() as db:
+        if db.execute("SELECT 1 FROM member WHERE username=?", (username,)).fetchone() is None:
+            abort(404)
+        if not change_membership(db, username, action == 'reinstate', reason, session['username']):
+            abort(409, 'Membership has already changed.')
+    return redirect('/hub/admin/members', code=303)

@@ -3,6 +3,7 @@
 {% block content %}
 <h2>Edit {{ profile.username }}'s Profile</h2>
 <form action="/hub/admin/profile" method="post">
+	<input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
 <table>
 <tr><th>Username</th><td><input type="hidden" name="username" value="{{ profile.username }}" />{{ profile.username }}</td></tr>
 <tr><th>Realname</th><td><input type="text" name="realname" value="{{ profile.realname }}" /></td></tr>

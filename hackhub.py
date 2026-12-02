@@ -7,7 +7,7 @@ from settings import *
 
 import sqlite3
 from pathlib import Path
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 # Data storage helpers
 def get_db():
@@ -15,6 +15,13 @@ def get_db():
     db = sqlite3.connect(database)
     db.row_factory = sqlite3.Row
     return db
+
+@contextmanager
+def write_transaction():
+    # Door checks and dispatch share this lock with credential revocation.
+    with closing(get_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        yield db
 
 def init_db():
     schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")

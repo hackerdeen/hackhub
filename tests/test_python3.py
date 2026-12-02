@@ -37,6 +37,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         config.SQLITE_DB = str(cls.state / 'synthetic.db')
         config.MESSAGES_FILE = str(cls.state / 'msgs.txt')
         config.SECRET_KEY = 'synthetic-session-signing-key'
+        config.DOOR_CODE = 'synthetic-shared-code'
         config.EMAIL_LIST_PATH = '/synthetic-email-list'
         config.status_api_secrets = {'synthetic-token': 'synthetic-bot'}
         config.OIDC_ISSUER = ISSUER
@@ -83,6 +84,11 @@ class Python3CompatibilityTest(unittest.TestCase):
             session['username'] = 'fixture'
             if director:
                 session['director_until'] = datetime.now(timezone.utc).timestamp() + 300
+
+    def admin_form_token(self, client, path, base_url=None):
+        response = client.get(path, base_url=base_url)
+        self.assertEqual(response.status_code, 200)
+        return re.search(r'name="csrf_token" value="([^"]+)"', response.text)[1]
 
     def test_wsgi_and_schema(self):
         self.assertIs(self.application, self.hub.app)
@@ -273,9 +279,10 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.assertIn(b'Admin section', visit('/hub/').data)
         self.assertEqual(visit('/hub/admin').status_code, 200)
         self.assertEqual(visit('/hub/admin/payment_dashboard').status_code, 200)
+        csrf = self.admin_form_token(self.client, '/hub/admin', LOGOUT_REDIRECT)
         with patch('admin.Member.add_payment') as add_payment:
             response = self.client.post('/hub/admin/payment', base_url=LOGOUT_REDIRECT,
-                                        data={'username': 'fixture'})
+                                        data={'username': 'fixture', 'csrf_token': csrf})
             self.assertEqual(response.location, '/hub/admin')
             add_payment.assert_called_once()
         with patch('admin.render_template', return_value='balance') as render:
@@ -284,7 +291,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
             expires = session['director_until']
             self.assertLessEqual(expires - datetime.now(timezone.utc).timestamp(), 300)
-            self.assertEqual(set(session), {'username', 'director_until'})
+            self.assertEqual(set(session), {'username', 'director_until', 'admin_csrf'})
 
         with patch('decorators.time', return_value=expires), ExitStack() as stack:
             self.assertNotIn(b'Admin section', visit('/hub/').data)
@@ -356,8 +363,9 @@ class Python3CompatibilityTest(unittest.TestCase):
         ldap.initialize = Mock(return_value=connection)
         dn = ModuleType('ldap.dn')
         dn.escape_dn_chars = Mock(return_value=r'élise\, test')
+        csrf = self.admin_form_token(self.client, '/hub/admin/applications')
         with patch.dict(sys.modules, {'ldap': ldap, 'ldap.dn': dn}):
-            self.assertEqual(self.client.post('/hub/admin/applications', data={'id': 1}).status_code, 302)
+            self.assertEqual(self.client.post('/hub/admin/applications', data={'id': 1, 'csrf_token': csrf}).status_code, 302)
         ldap.initialize.assert_called_once_with('ldaps://ldap.example.invalid')
         connection.simple_bind_s.assert_called_once_with('uid=fixture,dc=example', 'synthetic-bind-password')
         dn.escape_dn_chars.assert_called_once_with('élise, test')
@@ -381,12 +389,123 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.assertEqual(self.client.get('/hub/gen_url_code').status_code, 302)
         from door_code import user_url_code
 
-        code = user_url_code('fixture')
+        with closing(self.hub.get_db()) as db:
+            code = user_url_code(db, 'fixture')
         self.assertRegex(code, r'^[a-z0-9]{64}$')
         with patch('web.unlock', return_value=(True, 'fixture unlocked')) as web_unlock:
             response = self.client.get(f'/hub/open_door_code_json/{code}')
         self.assertEqual(response.json, {'unlocked': True, 'message': 'fixture unlocked'})
         web_unlock.assert_called_once_with('fixture')
+
+    def test_membership_lifecycle_and_door_revocation(self):
+        from member import Member
+
+        self.sign_in()
+        member_client = self.client
+        director = self.hub.app.test_client()
+        with director.session_transaction() as session:
+            session['username'] = 'fixture-director'
+            session['director_until'] = datetime.now(timezone.utc).timestamp() + 300
+
+        with closing(self.hub.get_db()) as db:
+            db.execute("UPDATE payment SET month=1, year=2000 WHERE username='fixture'")
+            payments = db.execute("SELECT * FROM payment").fetchall()
+            db.commit()
+        self.assertTrue(Member('fixture').is_active())
+        self.assertFalse(Member('fixture').is_paid())
+
+        with patch('web.unlock', return_value=(True, 'unlocked')) as unlock:
+            self.assertEqual(member_client.get('/hub/open_door').status_code, 302)
+            unlock.assert_called_once_with('fixture')
+        with patch('door_code.word', side_effect=['OLD', 'CREDENTIAL']):
+            self.assertEqual(member_client.get('/hub/door_code').status_code, 200)
+        self.assertEqual(member_client.get('/hub/gen_url_code').status_code, 302)
+        with closing(self.hub.get_db()) as db:
+            old_url_code = db.execute("SELECT code FROM url_codes").fetchone()[0]
+
+        listing = '/hub/admin/members'
+        terminate = listing + '/terminate'
+        reinstate = listing + '/reinstate'
+        form = {'username': 'fixture', 'reason': 'Resigned'}
+        csrf = self.admin_form_token(director, listing)
+        self.assertEqual(director.get(terminate).status_code, 405)
+        self.assertEqual(director.post(terminate, data=form).status_code, 403)
+        self.assertEqual(member_client.post(terminate, data=dict(form, csrf_token=csrf)).status_code, 403)
+        self.assertEqual(director.post(terminate, data=dict(form, reason=' ', csrf_token=csrf)).status_code, 400)
+        self.assertTrue(Member('fixture').is_active())
+
+        self.assertEqual(director.post(terminate, data=dict(form, csrf_token=csrf)).status_code, 303)
+        self.assertEqual(director.post(terminate, data=dict(form, csrf_token=csrf)).status_code, 409)
+        self.assertFalse(Member('fixture').is_active())
+        self.assertIn('Former members (1)', director.get(listing).text)
+        self.assertEqual(member_client.get('/hub/').status_code, 200)
+        door = member_client.get('/hub/door').text
+        self.assertIn('synthetic-shared-code', door)
+        self.assertNotIn(old_url_code, door)
+
+        def assert_old_credentials_revoked():
+            self.assertEqual(member_client.get('/hub/open_door_code_json/' + old_url_code).status_code, 404)
+            form_response = member_client.post('/hub/unlock_door_code', data={'code': old_url_code})
+            self.assertIn('Code not found', form_response.text)
+            sms = member_client.post('/api/sms', data={'Body': 'OLD CREDENTIAL'})
+            self.assertEqual(sms.text, 'Unknown code.')
+
+        with patch('web.unlock') as web_unlock, patch('api_sms.unlock') as sms_unlock:
+            for path in ('/hub/open_door', '/hub/door_code', '/hub/gen_url_code'):
+                response = member_client.get(path)
+                self.assertEqual(response.status_code, 403)
+                self.assertIn('active membership', response.text)
+            assert_old_credentials_revoked()
+            self.assertEqual(director.post(reinstate, data=dict(form, reason='Readmitted', csrf_token=csrf)).status_code, 303)
+            self.assertTrue(Member('fixture').is_active())
+            self.assertIn('Active members (1)', director.get(listing).text)
+            assert_old_credentials_revoked()
+            web_unlock.assert_not_called()
+            sms_unlock.assert_not_called()
+
+        with patch('door_code.word', side_effect=['OLD', 'CREDENTIAL', 'NEW', 'CREDENTIAL']):
+            self.assertIn('NEW CREDENTIAL', member_client.get('/hub/door_code').text)
+        self.assertEqual(member_client.get('/hub/gen_url_code').status_code, 302)
+        with closing(self.hub.get_db()) as db:
+            new_url_code = db.execute("SELECT code FROM url_codes").fetchone()[0]
+        self.assertNotEqual(new_url_code, old_url_code)
+        with patch('web.unlock', return_value=(True, 'unlocked')) as unlock:
+            self.assertTrue(member_client.get('/hub/open_door_code_json/' + new_url_code).json['unlocked'])
+            unlock.assert_called_once_with('fixture')
+        with patch('api_sms.unlock', return_value=(True, 'unlocked')) as unlock:
+            self.assertEqual(member_client.post('/api/sms', data={'Body': 'NEW CREDENTIAL'}).text, 'unlocked')
+            unlock.assert_called_once_with('fixture')
+
+        self.assertEqual(director.post(terminate, data=dict(form, reason='Second resignation', csrf_token=csrf)).status_code, 303)
+        with closing(self.hub.get_db()) as db:
+            first, second = db.execute("SELECT * FROM dismembered ORDER BY id").fetchall()
+            self.assertEqual(first['reason'], 'Resigned')
+            self.assertEqual(first['reason_reset'], 'Readmitted')
+            self.assertEqual(first['terminated_by'], 'fixture-director')
+            self.assertEqual(first['reinstated_by'], 'fixture-director')
+            self.assertGreaterEqual(first['date_reset'], first['timestamp'])
+            self.assertGreaterEqual(second['timestamp'], first['date_reset'])
+            self.assertIsNone(second['date_reset'])
+            self.assertEqual(db.execute("SELECT * FROM payment").fetchall(), payments)
+
+    def test_membership_migration_preserves_history_and_revokes_legacy_codes(self):
+        from member import migrate_membership
+
+        with closing(self.hub.get_db()) as db:
+            db.execute("ALTER TABLE dismembered DROP COLUMN terminated_by")
+            db.execute("ALTER TABLE dismembered DROP COLUMN reinstated_by")
+            db.execute("""INSERT INTO dismembered (user, timestamp, reason, date_reset, reason_reset)
+                          VALUES ('fixture', 10, 'Original reason', 20, 'Original reinstatement')""")
+            db.execute("INSERT INTO url_codes (code, username) VALUES ('legacy-url', 'fixture')")
+            db.execute("INSERT INTO door_codes (user, code, created) VALUES ('fixture', 'LEGACY SMS', 5)")
+            db.commit()
+        migrate_membership()
+        migrate_membership()
+        with closing(self.hub.get_db()) as db:
+            period = db.execute("SELECT * FROM dismembered").fetchone()
+            self.assertEqual(tuple(period)[1:], ('fixture', 10, 'Original reason', 20, 'Original reinstatement', None, None))
+            self.assertEqual(db.execute("SELECT count(*) FROM url_codes").fetchone()[0], 0)
+            self.assertIsNotNone(db.execute("SELECT used FROM door_codes").fetchone()[0])
 
     def test_mqtt_callbacks_and_wisdom_without_network(self):
         import paho.mqtt.client as mqtt

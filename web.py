@@ -1,10 +1,10 @@
 from flask import request, jsonify, Response, json, redirect, abort, render_template, session, json
-from hackhub import app, spaceapi, get_db, DOOR_CODE
-from member import Member
+from hackhub import app, spaceapi, get_db, write_transaction, DOOR_CODE
+from member import Member, is_active_member
 from status import Status, new_status
 from event import new_event, recent_events
 from bank import bank
-from door_code import new_code, add_url_code, url_codes, user_url_code
+from door_code import new_code, add_url_code, user_url_code
 from decorators import login_required, is_director
 from authlib.common.urls import add_params_to_uri
 from authlib.integrations.flask_client import OAuth, OAuthError
@@ -286,22 +286,27 @@ def hub_status_update():
 @app.route('/hub/door')
 @login_required
 def door():
-    return render_template("unlock.html", code=user_url_code(session['username']),
-                           door_code=DOOR_CODE)
-    
+    username = session['username']
+    with closing(get_db()) as db:
+        active = is_active_member(db, username)
+        code = user_url_code(db, username) if active else ''
+    return render_template("unlock.html", code=code, door_code=DOOR_CODE, active=active)
+
+
 from unlock import unlock
+
 
 @app.route('/hub/open_door')
 @login_required
 def open_door():
-    if Member(session['username']).is_active():
-        success, message = unlock(session['username'])
-        if success:
-            return redirect('/hub/door/'+urllib.parse.quote_plus(message))
-        else:
-            return redirect('/hub/door/'+urllib.parse.quote_plus("Well that didn't work... " + message))
-    else:
-        return redirect('/hub/door/'+urllib.parse.quote_plus("You have to pay to do that :)"))
+    username = session['username']
+    with write_transaction() as db:
+        if not is_active_member(db, username):
+            return render_template("open_door.html", response="Electronic door access requires active membership."), 403
+        success, message = unlock(username)
+    if not success:
+        message = "Well that didn't work... " + message
+    return redirect('/hub/door/' + urllib.parse.quote_plus(message))
 
 
 @app.route('/hub/door/<msg>')
@@ -312,21 +317,20 @@ def open_door_res(msg):
 @app.route('/hub/door_code')
 @login_required
 def door_code():
-    if Member(session['username']).is_active():
-        return render_template("door_code.html", code=new_code(session['username']))
-    else:
-        return render_template("open_door.html", response="You have to be an active member to do that.")
+    code = new_code(session['username'])
+    if code is None:
+        return render_template("open_door.html", response="Electronic door access requires active membership."), 403
+    return render_template("door_code.html", code=code)
+
 
 def unlock_code(code):
-    for c in url_codes():
-        if c[0] == code:
-            if Member(c[1]).is_active():
-                success, resp = unlock(c[1])
-                return True, success, resp
-            else:
-                return False, False, "Member is not active."
-    else:
-        return False, False, "Code not found"
+    with write_transaction() as db:
+        row = db.execute("SELECT username FROM url_codes WHERE code=?", (code,)).fetchone()
+        if row is None or not is_active_member(db, row['username']):
+            return False, False, "Code not found"
+        success, response = unlock(row['username'])
+        return True, success, response
+
 
 @app.route('/hub/open_door_code/<code>')
 def open_door_code(code):
@@ -352,7 +356,8 @@ def open_door_code_json(code):
 @app.route('/hub/gen_url_code')
 @login_required
 def gen_url_code():
-    add_url_code(session['username'])
+    if not add_url_code(session['username']):
+        return render_template("open_door.html", response="Electronic door access requires active membership."), 403
     return redirect('/hub/door')
 
 @app.route('/hub/so_form')

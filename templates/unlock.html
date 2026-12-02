@@ -4,6 +4,7 @@
 <h2>Unlock</h2>
 <p>The code for the outside doors at Kettock Lodge is {{ door_code }}.</p>
 <hr/>
+{% if active %}
 <p>To unlock the door into the space <a href="/hub/open_door">click here.</a></p>
 <p>Please make sure it's locked again when you're done.</p>
 
@@ -23,5 +24,8 @@
 without you needing to be logged in) <a href="/hub/gen_url_code">click
 here.</a></p>
 
+{% endif %}
+{% else %}
+<p>Electronic door access requires active membership.</p>
 {% endif %}
 {% endblock %}

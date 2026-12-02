@@ -124,6 +124,26 @@ sudo -u hackhub .venv/bin/python -c 'from hackhub import init_db, new_status; in
 
 Never initialise a restored database.
 
+## Membership lifecycle
+
+Directors can terminate or reinstate membership under **Admin → Active and
+former members**. Changes take effect immediately and record the reason and
+director. HackHub keeps membership history, payments and the user's Keycloak
+account. Electronic door access follows active membership regardless of arrears.
+Termination invalidates SMS and URL credentials. Reinstated members can
+generate new credentials. The shared static door code stays available as before.
+
+For an existing database, stop Apache, back up SQLite and run this once from
+the updated checkout before restarting Apache:
+
+```sh
+sudo -u hackhub .venv/bin/python -c 'import hackhub; from member import migrate_membership; migrate_membership()'
+```
+
+The migration adds two audit columns and invalidates credentials for accounts
+with older termination records. It preserves membership and payment records
+and can be rerun safely.
+
 ## Apache
 
 `/etc/apache2/sites-available/hackhub.conf` (HTTPS terminated by an upstream proxy):
@@ -192,7 +212,6 @@ Verify with `PRAGMA integrity_check;`. Retain protected off-host copies of the d
 
 ## Known issues
 
-- Membership termination/reinstatement needs an administrative workflow; audit access revocation across all door mechanisms.
 - Audit CSRF, state-changing GETs, session cookies and public APIs.
 - Invalidate old door credentials and rotate exposed secrets before public deployment. Redact OIDC callback query strings, status tokens and door codes from Apache/proxy logs.
 - LDAP approval commits SQLite before the directory update; direct LDAP integration is a candidate for removal.

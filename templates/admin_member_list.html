@@ -1,27 +1,44 @@
 {% extends "base.html" %}
-{% block title %}Home{% endblock %}
+{% block title %}Membership{% endblock %}
 {% block content %}
-<h2>Member list</h2>
-<p>The following {{ members|length }} members currently exist:</p>
-<table>
-<tr><th>Username</th>
-    <th>Real Name</th>
-    <th>email</th>
-</tr>
+<h2>Membership</h2>
+<p>Membership changes take effect immediately.</p>
+{% for title, members, action in [('Active members', active, 'terminate'), ('Former members', former, 'reinstate')] %}
+<h3>{{ title }} ({{ members|length }})</h3>
 {% for member in members %}
-<tr>
-	<td>{{ member.profile.username }}</td>
-	<td>{{ member.profile.realname }}</td>
-	<td>{{ member.profile.email }}</td>
-</tr>
+<section>
+<h4>{{ member.realname }} ({{ member.username }})</h4>
+<p>{{ member.email }} · <a href="{{ url_for('admin_requiredpayment_hist', u=member.username) }}">Payment history</a></p>
+<form action="{{ url_for('admin_requiredupdate_membership', action=action) }}" method="post">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="username" value="{{ member.username }}">
+    <label>Reason <input name="reason" required></label>
+    <button type="submit">{{ action|capitalize }} membership</button>
+</form>
+{% if history[member.username] %}
+<details>
+    <summary>Membership history</summary>
+    <ul>
+    {% for period in history[member.username] %}
+        <li>Terminated {{ period.timestamp|ts2readable }} by {{ period.terminated_by or 'unrecorded director' }}. {{ period.reason }}
+        {% if period.date_reset is not none %}
+        Reinstated {{ period.date_reset|ts2readable }} by {{ period.reinstated_by or 'unrecorded director' }}. {{ period.reason_reset or '' }}
+        {% endif %}
+        </li>
+    {% endfor %}
+    </ul>
+</details>
+{% endif %}
+</section>
 {% endfor %}
-</table>
+{% endfor %}
 
-<p>Python friendly version of list:</p>
+<details>
+<summary>Active member export</summary>
 <pre>[
-  {% for m in members %}
-  {'username':"{{ m.profile.username }}", 'name':"{{ m.profile.realname }}", 'email':"{{ m.profile.email }}" },
+  {% for member in active %}
+  {'username':"{{ member.username }}", 'name':"{{ member.realname }}", 'email':"{{ member.email }}" },
   {% endfor %}
 ]</pre>
-
+</details>
 {% endblock %}

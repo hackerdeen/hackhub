@@ -1,24 +1,22 @@
-from flask import request, jsonify, Response, json, session
-from door_code import active_codes, use_code, now
-from hackhub import app
+from time import time
+
+from flask import request, Response
+from hackhub import app, write_transaction
+from member import is_active_member
 from unlock import unlock
-from member import Member
+
 
 @app.route('/api/sms', methods=['POST'])
 def recv_sms():
     message = request.form['Body'].upper()
-    for code in active_codes():
-        if code[0] in message:
-            if Member(code[2]).is_active():
-                success, resp = unlock(code[2])
-                use_code(code[0])
-                return Response(resp, content_type='text/plain')
-            else:
-                return Response("The owner of that code is not an active member.",
-                                content_type='text/plain')
-    else:
-        return Response("Unknown code.", content_type='text/plain')
-
-
-
-
+    with write_transaction() as db:
+        for row in db.execute("SELECT code, user FROM door_codes WHERE used IS NULL"):
+            if row['code'] in message:
+                if not is_active_member(db, row['user']):
+                    return Response("The owner of that code is not an active member.",
+                                    content_type='text/plain')
+                _, response = unlock(row['user'])
+                db.execute("UPDATE door_codes SET used=? WHERE code=? AND used IS NULL",
+                           (int(time()), row['code']))
+                return Response(response, content_type='text/plain')
+    return Response("Unknown code.", content_type='text/plain')

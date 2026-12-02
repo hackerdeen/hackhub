@@ -69,7 +69,9 @@ CREATE TABLE dismembered (
        timestamp integer not null, -- UNIX timestamp
        reason text not null,
        date_reset integer, -- UNIX timestamp
-       reason_reset text
+       reason_reset text,
+       terminated_by text,
+       reinstated_by text
 );
 
 DROP TABLE IF EXISTS door_codes;

@@ -1,5 +1,6 @@
 import hackhub
 import time
+from contextlib import closing
 from itertools import *
 from datetime import date
 
@@ -61,12 +62,8 @@ class Member:
         return cur.fetchall()
     
     def is_active(self):
-        db = hackhub.get_db()
-        cur = db.cursor()
-        cur.execute("select * from dismembered where user=? and date_reset is null", (self.username,))
-        if cur.fetchone() == None:
-            return True
-        return False
+        with closing(hackhub.get_db()) as db:
+            return is_active_member(db, self.username)
     
     def is_paid(self, delta=0):
         attrs = [self.username, int(time.strftime("%m")), int(time.strftime("%Y"))]
@@ -177,16 +174,55 @@ def new_member(username, details):
     
     return True
 
-def undismember(username, reason):
-    db = hackhub.get_db()
-    cur = db.cursor()
-    cur.execute("select * from dismembered where user=?", (username,))
-    if cur.fetchone() == None:
-        raise ValueError("No such member to undismember")
-    t = int(time.time())
-    cur.execute("UPDATE dismembered SET date_reset=?, reason_reset=? where user=?", (t, reason, username))
-    db.commit()
-    cur.close()
+def is_active_member(db, username):
+    return db.execute("""
+        SELECT 1 FROM member WHERE username=? AND NOT EXISTS (
+            SELECT 1 FROM dismembered WHERE user=member.username AND date_reset IS NULL
+        )
+    """, (username,)).fetchone() is not None
+
+
+def revoke_door_credentials(db, username, timestamp):
+    # Retain SMS codes as used so their text cannot be issued again.
+    db.execute("""
+        UPDATE door_codes SET used=? WHERE used IS NULL AND EXISTS (
+            SELECT 1 FROM door_codes AS previous
+            WHERE previous.user=? AND instr(previous.code, door_codes.code)
+        )
+    """, (timestamp, username))
+    db.execute("DELETE FROM url_codes WHERE username=?", (username,))
+
+
+def migrate_membership():
+    with hackhub.write_transaction() as db:
+        columns = {column['name'] for column in db.execute("PRAGMA table_info(dismembered)")}
+        if {'terminated_by', 'reinstated_by'} <= columns:
+            return
+        for column in ('terminated_by', 'reinstated_by'):
+            if column not in columns:
+                db.execute(f"ALTER TABLE dismembered ADD COLUMN {column} TEXT")
+        timestamp = int(time.time())
+        for row in db.execute("SELECT DISTINCT user FROM dismembered"):
+            revoke_door_credentials(db, row['user'], timestamp)
+
+
+def change_membership(db, username, reinstate, reason, director):
+    timestamp = int(time.time())
+    if reinstate:
+        changed = db.execute("""
+            UPDATE dismembered SET date_reset=MAX(timestamp, ?), reason_reset=?, reinstated_by=?
+            WHERE user=? AND date_reset IS NULL
+        """, (timestamp, reason, director, username)).rowcount
+    else:
+        changed = db.execute("""
+            INSERT INTO dismembered (user, timestamp, reason, terminated_by)
+            SELECT ?, ?, ?, ? WHERE NOT EXISTS (
+                SELECT 1 FROM dismembered WHERE user=? AND date_reset IS NULL
+            )
+        """, (username, timestamp, reason, director, username)).rowcount
+    if changed:
+        revoke_door_credentials(db, username, timestamp)
+    return bool(changed)
 
 def all_member():
     db = hackhub.get_db()

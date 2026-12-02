@@ -23,6 +23,7 @@
 	<td>{{ application.received|ts2readable }}</td>
 	<td>
 	<form action="/hub/admin/applications" method="post">
+	<input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
 	<input type="hidden" name="id" value="{{ application.id }}" />
 	<input type="submit" value="Accept application" class="submit"/>
 	</form>

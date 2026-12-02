@@ -1,5 +1,6 @@
-from hackhub import get_db
-import time, calendar
+from hackhub import write_transaction
+from member import is_active_member
+from time import time
 from secrets import choice
 import string
 
@@ -12,56 +13,33 @@ def word():
     w = w.replace("'S", "")
     return w
 
-def now():
-    return calendar.timegm(time.gmtime())
-
 def new_code(username):
-    code = " ".join([word(), word()])
-    db = get_db()
-    cur = db.cursor()
-    cur.execute("""INSERT INTO door_codes (user, code, created) VALUES (?, ?, ?)""",
-                (username, code, now()))
-    db.commit()
-    cur.close()
-    return code
+    with write_transaction() as db:
+        if not is_active_member(db, username):
+            return None
+        for _ in range(10):
+            code = f"{word()} {word()}"
+            used_before = db.execute(
+                "SELECT 1 FROM door_codes WHERE instr(code, ?) OR instr(?, code) LIMIT 1",
+                (code, code),
+            ).fetchone()
+            if not used_before:
+                db.execute("INSERT INTO door_codes (user, code, created) VALUES (?, ?, ?)",
+                           (username, code, int(time())))
+                return code
+        raise RuntimeError("Could not generate a unique SMS unlock code")
 
-def active_codes():
-    db = get_db()
-    cur = db.cursor()
-    cur.execute("""SELECT code, created, user FROM door_codes WHERE used IS NULL""")
-    return cur.fetchall()
-
-def use_code(code):
-    db = get_db()
-    cur = db.cursor()
-    cur.execute("""UPDATE door_codes SET used = ? WHERE code == ? """,
-                (now(), code))
-    db.commit()
-    cur.close()
 
 def add_url_code(username):
-    code = ''.join([choice(string.ascii_lowercase+string.digits) for n in range(64)])
-    db = get_db()
-    cur = db.cursor()
-    cur.execute("""SELECT code, username FROM url_codes WHERE username = ?""", (username,))
-    if cur.fetchall():
-        cur.execute("""DELETE FROM url_codes WHERE username = ?""", (username,))
-    cur.execute("INSERT INTO url_codes (code, username) VALUES (?, ?)""", (code, username))
-    db.commit()
-    cur.close()
+    with write_transaction() as db:
+        if not is_active_member(db, username):
+            return False
+        code = ''.join(choice(string.ascii_lowercase + string.digits) for _ in range(64))
+        db.execute("DELETE FROM url_codes WHERE username=?", (username,))
+        db.execute("INSERT INTO url_codes (code, username) VALUES (?, ?)", (code, username))
+        return True
 
-def url_codes():
-    db = get_db()
-    cur = db.cursor()
-    cur.execute("""SELECT code, username FROM url_codes""")
-    return cur.fetchall()
 
-def user_url_code(username):
-    db = get_db()
-    cur = db.cursor()
-    cur.execute("""SELECT code FROM url_codes WHERE username = ?""", (username,))
-    res = cur.fetchall()
-    if res:
-        return res[0][0]
-    else:
-        return ""
+def user_url_code(db, username):
+    row = db.execute("SELECT code FROM url_codes WHERE username=?", (username,)).fetchone()
+    return row['code'] if row else ""
