@@ -1,6 +1,7 @@
 from flask import request, jsonify, Response, json, redirect, abort, render_template, session, json
 from hackhub import app, spaceapi, get_db, write_transaction, DOOR_CODE
 from member import Member, is_active_member
+from keycloak import user_profile
 from status import Status, new_status
 from event import new_event, recent_events
 from bank import bank
@@ -143,21 +144,33 @@ def hub_login_callback():
     if not token.get('id_token'):
         return redirect('/hub/login')
     identity = token.get('userinfo', {})
-    user = identity.get('preferred_username')
-    if not isinstance(user, str) or not user.strip():
+    subject = identity.get('sub')
+    if not isinstance(subject, str) or not subject.strip() or identity.get('iss') != OIDC_ISSUER:
         return redirect('/hub/login')
 
     with closing(get_db()) as db:
-        member = db.execute('SELECT 1 FROM member WHERE username=?', (user,)).fetchone()
+        member = db.execute(
+            "SELECT username FROM member WHERE oidc_issuer=? AND oidc_subject=?",
+            (OIDC_ISSUER, subject),
+        ).fetchone()
     session.clear()
-    if member is None:
-        session['application_username'] = user
-        return redirect('/hub/apply-for-membership')
-    session['username'] = user
-    expires = director_expiry(token.get('access_token'), identity.get('sub'))
+    expires = director_expiry(token.get('access_token'), subject)
     if expires is not None:
         session['director_until'] = expires
-    return redirect('/hub/')
+    if member is not None:
+        session['username'] = member['username']
+        session['oidc_issuer'] = OIDC_ISSUER
+        session['oidc_subject'] = subject
+        return redirect('/hub/')
+
+    session['application_identity'] = [OIDC_ISSUER, subject]
+    username = identity.get('preferred_username')
+    if isinstance(username, str) and username.strip():
+        session['application_username'] = username
+    if expires is not None:
+        return redirect('/hub/admin/identity')
+    return redirect('/hub/apply-for-membership')
+
 
 @app.route('/hub/logout')
 def hub_logout():
@@ -175,52 +188,56 @@ def hub_logout():
 
 @app.route('/hub/apply-for-membership', methods=['GET', 'POST'])
 def hub_apply_for_membership():
-    if not session.get('application_username'):
-        return redirect('/hub/')
-    try:
-        m = Member(session['application_username'])
-    except:
-        pass
-    else:
-        session['username'] = session['application_username']
-        del session['application_username']
+    identity = session.get('application_identity')
+    if not identity or identity[0] != OIDC_ISSUER:
         return redirect('/hub/')
 
-    db = get_db()
-    cur = db.cursor()
-    cur.execute('SELECT 1 FROM application WHERE username=?',
-        (session['application_username'],))
-    if cur.fetchone():
-        cur.close()
-        return render_template('membership_apply_thanks.html', status=Status().status)
-    cur.close()
+    with (write_transaction() if request.method == 'POST' else closing(get_db())) as db:
+        member = db.execute(
+            "SELECT username FROM member WHERE oidc_issuer=? AND oidc_subject=?", identity
+        ).fetchone()
+        if member is not None:
+            session['username'] = member['username']
+            session['oidc_issuer'] = identity[0]
+            session['oidc_subject'] = identity[1]
+            session.pop('application_username', None)
+            session.pop('application_identity')
+            return redirect('/hub/')
 
-    if request.method == 'GET':
-        return render_template('membership_apply.html', status=Status().status)
-    else:
-        try:
-            username = session['application_username']
-            realname = request.form['realname']
-            nickname = request.form['nickname']
-            email = request.form['email']
-            address = request.form['address']
-        except KeyError:
-            return redirect('/hub/apply-for-membership')
+        existing = db.execute(
+            "SELECT 1 FROM application WHERE oidc_issuer=? AND oidc_subject=?", identity
+        ).fetchone()
+        if existing is None:
+            username = session.get('application_username')
+            if not username or db.execute("SELECT 1 FROM member WHERE username=?", (username,)).fetchone():
+                abort(403, 'Ask a director to link your Keycloak account to your HackHub membership.')
+            if request.method == 'GET':
+                return render_template('membership_apply.html', status=Status().status)
 
-        cur = db.cursor()
-        cur.execute("""insert into application (username, realname,
-            nickname, email, address, received) values (?, ?, ?, ?, ?, strftime('%s', 'now'))""",
-            (username, realname, nickname, email, address))
-        db.commit()
-        cur.close()
+            fields = [request.form[name] for name in ('realname', 'nickname', 'email', 'address')]
+            changed = db.execute("""
+                INSERT INTO application (username, realname, nickname, email, address, received,
+                                         oidc_issuer, oidc_subject)
+                VALUES (?, ?, ?, ?, ?, strftime('%s', 'now'), ?, ?)
+                ON CONFLICT(username) DO UPDATE SET realname=excluded.realname,
+                    nickname=excluded.nickname, email=excluded.email, address=excluded.address,
+                    received=excluded.received, oidc_issuer=excluded.oidc_issuer,
+                    oidc_subject=excluded.oidc_subject
+                WHERE application.oidc_subject IS NULL AND application.accepted=0 AND application.ignored=0
+            """, (username, *fields, *identity)).rowcount
+            if not changed:
+                abort(409, 'This username has another application. Contact a director.')
 
-        return render_template('membership_apply_thanks.html', status=Status().status)
+    return render_template('membership_apply_thanks.html', status=Status().status)
+
 
 @app.route('/hub/profile')
 @login_required
 def hub_profile():
-    return render_template('profile.html', profile=Member(session['username']).get_profile(), 
-                           status=Status().status)
+    return render_template(
+        'profile.html', profile=Member(session['username']).get_profile(),
+        keycloak_profile=user_profile(session['oidc_subject']), status=Status().status,
+    )
 
 @app.route('/hub/profile/edit', methods=['GET', 'POST'])
 @login_required

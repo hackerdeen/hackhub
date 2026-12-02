@@ -34,6 +34,18 @@ def init_db():
     except Exception:
         Path(SQLITE_DB).unlink()
         raise
+
+def migrate_oidc_identities():
+    with write_transaction() as db:
+        for table in ('member', 'application'):
+            columns = {row['name'] for row in db.execute(f"PRAGMA table_info({table})")}
+            for column in ('oidc_issuer', 'oidc_subject'):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+            db.execute(f"""
+                CREATE UNIQUE INDEX IF NOT EXISTS {table}_oidc_identity
+                ON {table} (oidc_issuer, oidc_subject)
+            """)
         
 # Web API
 

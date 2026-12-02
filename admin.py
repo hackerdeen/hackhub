@@ -2,11 +2,12 @@ from flask import request, jsonify, Response, json, redirect, abort, render_temp
 from collections import defaultdict
 from contextlib import closing
 from hackhub import app, get_db, write_transaction
-from member import Member, all_member, new_member, active_members, change_membership
+from member import Member, all_member, active_members, change_membership
+from keycloak import user_profile
 from status import Status, new_status
 import settings
 import datetime, time
-from decorators import admin_required, admin_csrf_token
+from decorators import admin_required, admin_csrf_token, has_member_session
 from find_gaps import find_gaps
 
 app.jinja_env.globals['admin_csrf_token'] = admin_csrf_token
@@ -89,33 +90,32 @@ def payment_dashboard():
 @admin_required
 def admin_applications():
     if request.method == 'GET':
-        db = get_db()
-        cur = db.cursor()
-        cur.execute("""SELECT id, username, realname, nickname, email, address, received
-            FROM application WHERE accepted=0 AND ignored=0 ORDER BY id DESC""")
-        applications = cur.fetchall()
-        cur.close()
+        with closing(get_db()) as db:
+            applications = db.execute("""
+                SELECT id, username, realname, nickname, email, address, received, oidc_subject
+                FROM application WHERE accepted=0 AND ignored=0 ORDER BY id DESC
+            """).fetchall()
         return render_template('admin_applications.html', applications=applications)
     else:
-        id = int(request.form['id'])
-        db = get_db()
-        cur = db.cursor()
-        cur.execute("""SELECT username, realname, nickname, email, address
-            FROM application WHERE id=? AND accepted=0""", (id,))
-        row = cur.fetchone()
-        if not row:
-            cur.close()
-            return redirect('/hub/admin/applications')
-
-        details = dict(zip(list(row.keys()), row))
-        username = details['username']
-        details['key'] = 0
-        details['adm'] = 0
-        new_member(username, details)
-
-        cur.execute('UPDATE application SET accepted=1 WHERE id=?', (id,))
-        db.commit()
-        cur.close()
+        with write_transaction() as db:
+            row = db.execute("""
+                SELECT username, realname, nickname, email, address, oidc_issuer, oidc_subject
+                FROM application WHERE id=? AND accepted=0 AND ignored=0
+            """, (request.form['id'],)).fetchone()
+            if row is None:
+                return redirect('/hub/admin/applications')
+            if row['oidc_issuer'] != settings.OIDC_ISSUER or not row['oidc_subject']:
+                abort(409, 'The applicant must sign in with Keycloak and submit a fresh application.')
+            created = db.execute("""
+                INSERT INTO member (username, realname, nickname, email, address, oidc_issuer,
+                                    oidc_subject, key, adm, remote)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
+                ON CONFLICT DO NOTHING
+            """, tuple(row)).rowcount
+            if not created:
+                abort(409, 'The username or Keycloak account is already associated with a member.')
+            username = row['username']
+            db.execute("UPDATE application SET accepted=1 WHERE id=?", (request.form['id'],))
 
         import ldap
         from ldap.dn import escape_dn_chars
@@ -225,3 +225,36 @@ def update_membership(action):
         if not change_membership(db, username, action == 'reinstate', reason, session['username']):
             abort(409, 'Membership has already changed.')
     return redirect('/hub/admin/members', code=303)
+
+
+@app.route('/hub/admin/identity', methods=['GET', 'POST'])
+@admin_required(allow_unlinked=True)
+def link_identity():
+    bootstrap = not has_member_session()
+    own_subject = session['application_identity'][1] if bootstrap else None
+    if request.method == 'GET':
+        return render_template('admin_identity.html', own_subject=own_subject)
+
+    username = request.form.get('username', '').strip()
+    subject = request.form.get('subject', '').strip()
+    if not username or not subject:
+        abort(400, 'A member username and Keycloak user ID are required.')
+    if bootstrap and subject != own_subject:
+        abort(403)
+    profile = user_profile(subject)
+    if profile is None:
+        return render_template('admin_identity.html', own_subject=own_subject,
+                               error='Unable to verify the Keycloak account.'), 503
+    if request.form.get('confirm') != 'yes':
+        return render_template('admin_identity.html', own_subject=own_subject,
+                               username=username, subject=subject, account=profile)
+
+    with write_transaction() as db:
+        changed = db.execute("""
+            UPDATE member SET oidc_issuer=?, oidc_subject=?
+            WHERE username=? AND oidc_issuer IS NULL AND oidc_subject IS NULL
+              AND NOT EXISTS (SELECT 1 FROM member WHERE oidc_issuer=? AND oidc_subject=?)
+        """, (settings.OIDC_ISSUER, subject, username, settings.OIDC_ISSUER, subject)).rowcount
+        if not changed:
+            abort(409, 'The member does not exist or the member or Keycloak account is already linked.')
+    return redirect('/hub/apply-for-membership' if bootstrap else '/hub/admin/members', code=303)

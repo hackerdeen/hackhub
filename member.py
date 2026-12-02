@@ -29,7 +29,7 @@ class Member:
     def refresh_profile(self):
         db = hackhub.get_db()
         cur = db.cursor()
-        cur.execute("select * from member where username=?", (
+        cur.execute(f"SELECT {', '.join(self.schema)} FROM member WHERE username=?", (
                     self.username,
                     ))
         profile = cur.fetchone()
@@ -150,30 +150,6 @@ class Member:
         db.commit()
     
                 
-def new_member(username, details):
-    try:
-        if Member(username).refresh_profile(): # Does the user exist?
-            return False
-    except Exception as e:
-        if not "No such member" in str(e):
-            raise e
-    db = hackhub.get_db()
-    cur = db.cursor()
-    cur.execute("""insert into member (username, realname,
-        nickname, email, address, key, adm, remote) values (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (username, details['realname'], details['nickname'], details['email'],
-        details['address'], details['key'], details['adm'], details.get('remote', 0)))
-    db.commit()
-    cur.close()
-    try:
-        m = Member(username)
-    except Exception as e:
-        if not "No such member" in str(e):
-            raise e
-    m.update_profile(details)
-    
-    return True
-
 def is_active_member(db, username):
     return db.execute("""
         SELECT 1 FROM member WHERE username=? AND NOT EXISTS (

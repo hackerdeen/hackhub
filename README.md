@@ -79,10 +79,24 @@ Register `OIDC_CALLBACK_URL` under Valid Redirect URIs and
 issuer discovery and requests `openid profile email`. Keycloak may prompt
 the user to confirm logout.
 
-For this isolated development deployment, the validated ID token's
-`preferred_username` must match the existing SQLite member username. Accounts
-without a matching member can apply for membership. Generate a fresh
-`SECRET_KEY` when switching this deployment to OIDC to expire existing sessions.
+HackHub signs members in by the validated OIDC issuer and subject. Existing
+members need an explicit link. An unlinked director can link their own
+identity at sign-in, then link other records under **Admin → Active and former
+members → Link a Keycloak account** using the user ID from Keycloak. New
+applicants are linked on approval. Pending applications from before the
+migration must be resubmitted after signing in.
+
+Set `KEYCLOAK_SERVICE_CLIENT_ID` to `hackhub-service` and set its separate
+`KEYCLOAK_SERVICE_CLIENT_SECRET` in `local_settings.py`. Enable service accounts
+with read-only user access. HackHub uses the client credentials grant to read
+legal name, email, postal address and payment reference. The existing local
+profile remains editable and available during a Keycloak API outage.
+
+Back up an existing database and run the identity migration before restarting Apache.
+
+```sh
+sudo -u hackhub .venv/bin/python -c 'from hackhub import migrate_oidc_identities; migrate_oidc_identities()'
+```
 
 In Keycloak, open **Clients → hackhub-dev → Client scopes → Evaluate** and
 preview the **access token** for a user. Check `resource_access.hackhub-dev.roles`

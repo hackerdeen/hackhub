@@ -12,8 +12,11 @@ create table member (
   address text not null,
   key integer not null,
   adm integer not null,
-  remote integer not null
+  remote integer not null,
+  oidc_issuer text,
+  oidc_subject text
 );
+CREATE UNIQUE INDEX member_oidc_identity ON member (oidc_issuer, oidc_subject);
 
 drop table if exists payment;
 create table payment (
@@ -108,8 +111,11 @@ CREATE TABLE application (
        address text not null,
        received integer not null default 0,
        ignored integer not null default 0,
-       ignored_by text
+       ignored_by text,
+       oidc_issuer text,
+       oidc_subject text
        );
+CREATE UNIQUE INDEX application_oidc_identity ON application (oidc_issuer, oidc_subject);
 
 DROP TABLE IF EXISTS url_codes;
 CREATE TABLE url_codes (

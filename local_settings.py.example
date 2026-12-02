@@ -6,3 +6,5 @@ OIDC_CLIENT_ID = "hackhub-dev"
 OIDC_CLIENT_SECRET = "" # Keycloak client secret
 OIDC_CALLBACK_URL = "https://hackhub.fenden.uk/hub/login/callback"
 OIDC_LOGOUT_REDIRECT_URL = "https://hackhub.fenden.uk/"
+KEYCLOAK_SERVICE_CLIENT_ID = "hackhub-service"
+KEYCLOAK_SERVICE_CLIENT_SECRET = "" # Separate read-only Admin API client secret

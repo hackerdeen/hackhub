@@ -23,6 +23,9 @@ from requests import Response
 ISSUER = 'https://sso.example.invalid/realms/test'
 CLIENT_ID = 'fixture-client'
 CLIENT_SECRET = 'synthetic-client-secret'
+SUBJECT = 'synthetic-subject'
+SERVICE_CLIENT = 'fixture-service'
+SERVICE_SECRET = 'synthetic-service-secret'
 CALLBACK = 'https://hub.example.invalid/hub/login/callback'
 LOGOUT_REDIRECT = 'https://hub.example.invalid/'
 PROTOCOL = ISSUER + '/protocol/openid-connect'
@@ -45,6 +48,8 @@ class Python3CompatibilityTest(unittest.TestCase):
         config.OIDC_CLIENT_SECRET = CLIENT_SECRET
         config.OIDC_CALLBACK_URL = CALLBACK
         config.OIDC_LOGOUT_REDIRECT_URL = LOGOUT_REDIRECT
+        config.KEYCLOAK_SERVICE_CLIENT_ID = ''
+        config.KEYCLOAK_SERVICE_CLIENT_SECRET = ''
         config.LDAP_URI = 'ldaps://ldap.example.invalid'
         config.LDAP_BIND_DN = 'uid=fixture,dc=example'
         config.LDAP_PASSWORD = 'synthetic-bind-password'
@@ -74,6 +79,7 @@ class Python3CompatibilityTest(unittest.TestCase):
             db.execute("INSERT INTO status VALUES (1, 1, 'Synthetic open', 'fixture', '2000-01-01')")
             db.execute("""INSERT INTO member (username, realname, nickname, email, address, key, adm, remote)
                           VALUES ('fixture', 'Élise Fixture', 'fixture', 'test@example.invalid', '', 0, 1, 0)""")
+            db.execute("UPDATE member SET oidc_issuer=?, oidc_subject=?", (ISSUER, SUBJECT))
             today = datetime.now(timezone.utc)
             db.execute("INSERT INTO payment (username, month, year) VALUES ('fixture', ?, ?)",
                        (today.month, today.year))
@@ -81,7 +87,7 @@ class Python3CompatibilityTest(unittest.TestCase):
 
     def sign_in(self, director=False):
         with self.client.session_transaction() as session:
-            session['username'] = 'fixture'
+            session.update(username='fixture', oidc_issuer=ISSUER, oidc_subject=SUBJECT)
             if director:
                 session['director_until'] = datetime.now(timezone.utc).timestamp() + 300
 
@@ -141,7 +147,7 @@ class Python3CompatibilityTest(unittest.TestCase):
             history = Member('fixture').payment_history(2)
         self.assertEqual([row[:2] for row in history], [(2025, 1), (2024, 12)])
 
-    def oidc_provider(self, stack, username='fixture', invalid=None, resources=None, invalid_access=None):
+    def oidc_provider(self, stack, username='fixture', invalid=None, resources=None, invalid_access=None, subject=SUBJECT):
         from web import oidc
 
         key = RSAKey.generate_key(2048, parameters={'kid': 'fixture'})
@@ -179,7 +185,7 @@ class Python3CompatibilityTest(unittest.TestCase):
                 claims = {
                     'iss': ISSUER,
                     'aud': CLIENT_ID,
-                    'sub': 'synthetic-subject',
+                    'sub': subject,
                     'iat': now - 60,
                     'exp': now + 300,
                     'nonce': authorization['nonce'][0],
@@ -196,7 +202,7 @@ class Python3CompatibilityTest(unittest.TestCase):
                 elif invalid == 'username':
                     del claims['preferred_username']
                 access_claims = {
-                    'iss': ISSUER, 'azp': CLIENT_ID, 'sub': 'synthetic-subject',
+                    'iss': ISSUER, 'azp': CLIENT_ID, 'sub': subject,
                     'aud': 'account', 'iat': now, 'exp': now + 3600,
                 }
                 if resources is not None:
@@ -250,7 +256,7 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertEqual(self.oidc_callback(state).location, '/hub/')
             self.assertEqual(transport.call_count, 3)
             with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
-                self.assertEqual(dict(session), {'username': 'fixture'})
+                self.assertEqual(dict(session), {'username': 'fixture', 'oidc_issuer': ISSUER, 'oidc_subject': SUBJECT})
             self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).status_code, 403)
             self.assertEqual(self.oidc_callback(state).location, '/hub/login')
             self.assertEqual(transport.call_count, 3)
@@ -291,7 +297,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
             expires = session['director_until']
             self.assertLessEqual(expires - datetime.now(timezone.utc).timestamp(), 300)
-            self.assertEqual(set(session), {'username', 'director_until', 'admin_csrf'})
+            self.assertEqual(set(session), {'username', 'oidc_issuer', 'oidc_subject', 'director_until', 'admin_csrf'})
 
         with patch('decorators.time', return_value=expires), ExitStack() as stack:
             self.assertNotIn(b'Admin section', visit('/hub/').data)
@@ -325,12 +331,13 @@ class Python3CompatibilityTest(unittest.TestCase):
 
     def test_oidc_applicant(self):
         with ExitStack() as stack:
-            state, _ = self.oidc_provider(stack, username='new-applicant')
+            state, _ = self.oidc_provider(stack, username='new-applicant', subject='applicant-subject')
             with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
                 session['username'] = 'fixture'
             self.assertEqual(self.oidc_callback(state).location, '/hub/apply-for-membership')
             with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
-                self.assertEqual(dict(session), {'application_username': 'new-applicant'})
+                self.assertEqual(dict(session), {'application_username': 'new-applicant',
+                                                 'application_identity': [ISSUER, 'applicant-subject']})
             self.assertEqual(self.client.get('/hub/', base_url=LOGOUT_REDIRECT).location, '/hub/login')
             form = {'realname': 'New Applicant', 'nickname': 'new', 'email': 'new@example.invalid', 'address': ''}
             self.assertEqual(self.client.post('/hub/apply-for-membership', base_url=LOGOUT_REDIRECT,
@@ -338,8 +345,101 @@ class Python3CompatibilityTest(unittest.TestCase):
             with closing(self.hub.get_db()) as db:
                 self.assertEqual(db.execute('SELECT username FROM application').fetchone()[0], 'new-applicant')
 
+    def test_oidc_linked_identity_survives_keycloak_rename(self):
+        with ExitStack() as stack:
+            state, _ = self.oidc_provider(stack, username='renamed-in-keycloak')
+            self.assertEqual(self.oidc_callback(state).location, '/hub/')
+            with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
+                self.assertEqual(session['username'], 'fixture')
+
+        self.client = self.hub.app.test_client()
+        with ExitStack() as stack:
+            state, _ = self.oidc_provider(stack, subject='different-subject')
+            self.assertEqual(self.oidc_callback(state).location, '/hub/apply-for-membership')
+            self.assertEqual(self.client.get('/hub/apply-for-membership', base_url=LOGOUT_REDIRECT).status_code, 403)
+            self.assertEqual(self.client.get('/hub/', base_url=LOGOUT_REDIRECT).location, '/hub/login')
+
+    def test_director_identity_link_and_bootstrap_scope(self):
+        with closing(self.hub.get_db()) as db:
+            db.execute("UPDATE member SET oidc_issuer=NULL, oidc_subject=NULL")
+            db.commit()
+        with ExitStack() as stack:
+            state, _ = self.oidc_provider(stack, resources={CLIENT_ID: {'roles': ['director']}})
+            self.assertEqual(self.oidc_callback(state).location, '/hub/admin/identity')
+
+        self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).location, '/hub/login')
+        path = '/hub/admin/identity'
+        csrf = self.admin_form_token(self.client, path, LOGOUT_REDIRECT)
+        form = {'username': 'fixture', 'subject': SUBJECT, 'csrf_token': csrf}
+        with patch('admin.user_profile', return_value=None):
+            self.assertEqual(self.client.post(path, base_url=LOGOUT_REDIRECT, data=form).status_code, 503)
+        with patch('admin.user_profile', return_value={'username': 'keycloak-fixture'}):
+            self.assertEqual(self.client.post(path, base_url=LOGOUT_REDIRECT,
+                                              data=dict(form, subject='other-subject')).status_code, 403)
+            self.assertIn(b'keycloak-fixture', self.client.post(path, base_url=LOGOUT_REDIRECT, data=form).data)
+            self.assertEqual(self.client.post(path, base_url=LOGOUT_REDIRECT,
+                                              data=dict(form, confirm='yes')).status_code, 303)
+            self.assertEqual(self.client.post(path, base_url=LOGOUT_REDIRECT,
+                                              data=dict(form, confirm='yes')).status_code, 409)
+        self.assertEqual(self.client.get('/hub/apply-for-membership', base_url=LOGOUT_REDIRECT).location, '/hub/')
+        self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).status_code, 200)
+
+    def test_read_only_keycloak_profile(self):
+        from requests import Timeout
+
+        self.sign_in()
+        self.enterContext(patch.multiple('keycloak.settings', KEYCLOAK_SERVICE_CLIENT_ID=SERVICE_CLIENT,
+                                         KEYCLOAK_SERVICE_CLIENT_SECRET=SERVICE_SECRET))
+        user = {
+            'id': SUBJECT, 'username': 'fixture', 'firstName': 'Legal', 'lastName': 'Name',
+            'email': 'kc@example.invalid',
+            'attributes': {'postal_address': ['Keycloak street'], 'payment_reference': ['SO-123']},
+        }
+        with patch('keycloak.requests.post', return_value=Mock(
+            status_code=200, json=Mock(return_value={'access_token': 'synthetic-service-token'})
+        )) as post, patch('keycloak.requests.get', return_value=Mock(
+            status_code=200, json=Mock(return_value=user)
+        )) as get:
+            page = self.client.get('/hub/profile')
+            self.assertEqual(page.status_code, 200)
+            for text in ('Legal Name', 'kc@example.invalid', 'Keycloak street', 'SO-123', 'test@example.invalid'):
+                self.assertIn(text, page.text)
+            post.assert_called_once_with(PROTOCOL + '/token', data={'grant_type': 'client_credentials'},
+                                         auth=(SERVICE_CLIENT, SERVICE_SECRET), timeout=5, allow_redirects=False)
+            get.assert_called_once_with('https://sso.example.invalid/admin/realms/test/users/' + SUBJECT,
+                                        headers={'Authorization': 'Bearer synthetic-service-token'},
+                                        timeout=5, allow_redirects=False)
+        with patch('keycloak.requests.post', side_effect=Timeout):
+            page = self.client.get('/hub/profile')
+            self.assertEqual(page.status_code, 200)
+            self.assertIn('Keycloak profile is currently unavailable.', page.text)
+            self.assertIn('test@example.invalid', page.text)
+
+    def test_identity_migration_preserves_data_and_enforces_uniqueness(self):
+        from sqlite3 import IntegrityError
+
+        with closing(self.hub.get_db()) as db:
+            for table in ('member', 'application'):
+                db.execute(f"DROP INDEX {table}_oidc_identity")
+                db.execute(f"ALTER TABLE {table} DROP COLUMN oidc_subject")
+                db.execute(f"ALTER TABLE {table} DROP COLUMN oidc_issuer")
+            db.commit()
+        self.hub.migrate_oidc_identities()
+        self.hub.migrate_oidc_identities()
+        with closing(self.hub.get_db()) as db:
+            self.assertEqual(tuple(db.execute("SELECT username, oidc_issuer, oidc_subject FROM member").fetchone()),
+                             ('fixture', None, None))
+            self.assertEqual(db.execute("SELECT username FROM payment").fetchone()[0], 'fixture')
+            db.execute("UPDATE member SET oidc_issuer=?, oidc_subject=?", (ISSUER, SUBJECT))
+            with self.assertRaises(IntegrityError):
+                db.execute("""
+                    INSERT INTO member (username, realname, nickname, email, address, key, adm, remote,
+                                        oidc_issuer, oidc_subject)
+                    VALUES ('other', '', '', '', '', 0, 0, 0, ?, ?)
+                """, (ISSUER, SUBJECT))
+
     def test_oidc_rejects_invalid_responses(self):
-        for invalid in ('state', 'signature', 'issuer', 'audience', 'expiry', 'nonce', 'username', 'no ID token'):
+        for invalid in ('state', 'signature', 'issuer', 'audience', 'expiry', 'nonce', 'no ID token'):
             with self.subTest(invalid=invalid), ExitStack() as stack:
                 self.client = self.hub.app.test_client()
                 state, transport = self.oidc_provider(stack, invalid=invalid)
@@ -354,8 +454,8 @@ class Python3CompatibilityTest(unittest.TestCase):
     def test_ldap_approval(self):
         self.sign_in(director=True)
         with closing(self.hub.get_db()) as db:
-            db.execute("""INSERT INTO application (username, realname, nickname, email, address)
-                          VALUES ('élise, test', 'Élise Test', 'élise', 'app@example.invalid', '')""")
+            db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer, oidc_subject)
+                          VALUES ('élise, test', 'Élise Test', 'élise', 'app@example.invalid', '', ?, 'new-subject')""", (ISSUER,))
             db.commit()
         ldap = ModuleType('ldap')
         ldap.MOD_ADD = 0
@@ -373,7 +473,8 @@ class Python3CompatibilityTest(unittest.TestCase):
             'cn=members,dc=example', [(0, 'member', [r'uid=élise\, test,ou=users,dc=example'.encode()])])
         connection.unbind_s.assert_called_once()
         with closing(self.hub.get_db()) as db:
-            self.assertEqual(db.execute("SELECT remote FROM member WHERE username='élise, test'").fetchone()[0], 0)
+            member = db.execute("SELECT remote, oidc_issuer, oidc_subject FROM member WHERE username='élise, test'").fetchone()
+            self.assertEqual(tuple(member), (0, ISSUER, 'new-subject'))
             self.assertEqual(db.execute("SELECT accepted FROM application WHERE id=1").fetchone()[0], 1)
 
     def test_door_routes_with_synthetic_codes(self):
@@ -404,7 +505,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         member_client = self.client
         director = self.hub.app.test_client()
         with director.session_transaction() as session:
-            session['username'] = 'fixture-director'
+            session.update(username='fixture-director', oidc_issuer=ISSUER, oidc_subject='director-subject')
             session['director_until'] = datetime.now(timezone.utc).timestamp() + 300
 
         with closing(self.hub.get_db()) as db:

@@ -17,6 +17,17 @@
 <p class="info">You are{% if profile.key == 0 %} <b>not</b>{% endif %} a keyholder.</p>
 {% if is_director() %}<p class="info">You have director access.</p>{% endif %}
 <p class="info">You are{% if profile.remote == 0 %} <b>not</b>{% endif %} a remote member.</p>
+<h2>Keycloak profile</h2>
+{% if keycloak_profile %}
+<table>
+<tr><th>Legal name</th><td>{{ keycloak_profile.legal_name }}</td></tr>
+<tr><th>Email</th><td>{{ keycloak_profile.email }}</td></tr>
+<tr><th>Postal address</th><td>{{ keycloak_profile.postal_address|nl2br }}</td></tr>
+<tr><th>Payment reference</th><td>{{ keycloak_profile.payment_reference }}</td></tr>
+</table>
+{% else %}
+<p>Keycloak profile is currently unavailable.</p>
+{% endif %}
 <h2>Profile &raquo; Change Password</h2>
 <p>The password change functionality is now part of <a href="https://id.57north.org.uk/changePassword">57North ID</a>.</p>
 {% endblock %}
