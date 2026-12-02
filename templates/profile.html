@@ -1,33 +1,21 @@
 {% extends "base.html" %}
-{% block title %}Home{% endblock %}
+{% block title %}My Profile{% endblock %}
 {% block content %}
 <h2>My Profile</h2>
+{% if profile %}
 <table>
 <tr><th>Username</th><td>{{ profile.username }}</td></tr>
-<tr><th>Realname</th><td>{{ profile.realname }}</td></tr>
-<tr><th>Nickname</th><td>{{ profile.nickname }}</td></tr>
+<tr><th>Legal name</th><td>{{ profile.legal_name }}</td></tr>
 <tr><th>Email</th><td>{{ profile.email }}</td></tr>
-<tr><th>IRC Handle</th><td>{{ profile.irc }}</td></tr>
-<tr><th>Twitter Username</th><td>{{ profile.twitter }}</td></tr>
-<tr><th>Github Username</th><td>{{ profile.github }}</td></tr>
-<tr><th>Address</th><td>{{ profile.address|nl2br}}</td></tr>
-</table>
-<p><a href="/hub/profile/edit">Edit Your Profile</a></p>
-<p><a href="/hub/profile/emails">Email preferences</a></p>
-<p class="info">You are{% if profile.key == 0 %} <b>not</b>{% endif %} a keyholder.</p>
-{% if is_director() %}<p class="info">You have director access.</p>{% endif %}
-<p class="info">You are{% if profile.remote == 0 %} <b>not</b>{% endif %} a remote member.</p>
-<h2>Keycloak profile</h2>
-{% if keycloak_profile %}
-<table>
-<tr><th>Legal name</th><td>{{ keycloak_profile.legal_name }}</td></tr>
-<tr><th>Email</th><td>{{ keycloak_profile.email }}</td></tr>
-<tr><th>Postal address</th><td>{{ keycloak_profile.postal_address|nl2br }}</td></tr>
-<tr><th>Payment reference</th><td>{{ keycloak_profile.payment_reference }}</td></tr>
+<tr><th>Postal address</th><td>{{ profile.postal_address|nl2br }}</td></tr>
+<tr><th>Payment reference</th><td>{{ profile.payment_reference }}</td></tr>
 </table>
 {% else %}
-<p>Keycloak profile is currently unavailable.</p>
+<p>Your personal details are currently unavailable.</p>
 {% endif %}
-<h2>Profile &raquo; Change Password</h2>
-<p>The password change functionality is now part of <a href="https://id.57north.org.uk/changePassword">57North ID</a>.</p>
+<p><a href="{{ account_url }}">Edit Your Profile</a></p>
+<p><a href="/hub/profile/emails">Email preferences</a></p>
+<p class="info">You are{% if not member.is_keyholder() %} <b>not</b>{% endif %} a keyholder.</p>
+{% if is_director() %}<p class="info">You have director access.</p>{% endif %}
+<p class="info">You are{% if not member.is_remote() %} <b>not</b>{% endif %} a remote member.</p>
 {% endblock %}

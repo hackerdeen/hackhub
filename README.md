@@ -89,8 +89,9 @@ migration must be resubmitted after signing in.
 Set `KEYCLOAK_SERVICE_CLIENT_ID` to `hackhub-service` and set its separate
 `KEYCLOAK_SERVICE_CLIENT_SECRET` in `local_settings.py`. Enable service accounts
 with read-only user access. HackHub uses the client credentials grant to read
-legal name, email, postal address and payment reference. The existing local
-profile remains editable and available during a Keycloak API outage.
+legal name, email, postal address and payment reference. Members edit their
+personal details in the Keycloak Account Console. Standing order instructions
+use the Keycloak payment reference.
 
 Back up an existing database and run the identity migration before restarting Apache.
 

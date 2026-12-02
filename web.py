@@ -235,25 +235,14 @@ def hub_apply_for_membership():
 @login_required
 def hub_profile():
     return render_template(
-        'profile.html', profile=Member(session['username']).get_profile(),
-        keycloak_profile=user_profile(session['oidc_subject']), status=Status().status,
+        'profile.html',
+        member=Member(session['username']),
+        profile=user_profile(session['oidc_subject']),
+        account_url=f'{OIDC_ISSUER}/account/',
+        status=Status().status,
     )
 
-@app.route('/hub/profile/edit', methods=['GET', 'POST'])
-@login_required
-def hub_profile_edit():
-    if request.method == 'GET':
-        return render_template('profile_edit.html', profile=Member(session['username']).get_profile(), 
-                               status=Status().status)
-    elif request.method == 'POST':
-        updatable = ['realname', 'nickname', 'email', 'twitter', 'irc', 'github', 'address']
-        update = {}
-        for x in request.form:
-            if x in updatable:
-                update[x] = None if request.form[x] == 'None' else request.form[x]
-                m = Member(session['username'])
-                m.update_profile(update)
-        return redirect('/hub/')
+
 @app.route('/hub/profile/emails')
 @login_required
 def profile_emails():
@@ -380,13 +369,15 @@ def gen_url_code():
 @app.route('/hub/so_form')
 @login_required
 def so_form():
-    return render_template("standing_order.html", member=Member(session['username']),
-                           bank=bank)
+    profile = user_profile(session['oidc_subject'])
+    return render_template("standing_order.html", bank=bank,
+                           payment_reference=profile and profile['payment_reference'].strip())
 
 
 @app.route('/hub/setup_payment')
 @login_required
 def setup_payment():
-    return render_template("setup_payment.html", member=Member(session['username']),
-                           bank=bank)
+    profile = user_profile(session['oidc_subject'])
+    return render_template("setup_payment.html", bank=bank,
+                           payment_reference=profile and profile['payment_reference'].strip())
 

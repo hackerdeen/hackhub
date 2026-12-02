@@ -5,6 +5,7 @@
 </head>
 <body>
 <h1>New Standing Order Instruction</h1>
+{% if payment_reference %}
 <p>Please set up the following standing order and debit my/our account accordingly</p>
 
 <h2>Account details</h2>
@@ -15,7 +16,7 @@
 
 <h2>Payee details</h2>
 <p>Account name: {{ bank.act_name }}</p>
-<p>Payment ref: {{ member.username }}</p>
+<p>Payment ref: {{ payment_reference }}</p>
 <p>Account number: {{ bank.act_number }}</p>
 <p>Sort code: {{ bank.sort_code }}</p>
 
@@ -29,6 +30,9 @@
 <p class="incomplete"> </p>
 <p class="incomplete">Date:</p>
 
+{% else %}
+<p>Your payment reference is unavailable. Please contact a director before setting up a standing order.</p>
+{% endif %}
 </body>
 </html>
 

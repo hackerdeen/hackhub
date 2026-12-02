@@ -387,11 +387,14 @@ class Python3CompatibilityTest(unittest.TestCase):
     def test_read_only_keycloak_profile(self):
         from requests import Timeout
 
-        self.sign_in()
+        self.sign_in(director=True)
+        with closing(self.hub.get_db()) as db:
+            db.execute("UPDATE member SET key=1, remote=1 WHERE username='fixture'")
+            db.commit()
         self.enterContext(patch.multiple('keycloak.settings', KEYCLOAK_SERVICE_CLIENT_ID=SERVICE_CLIENT,
                                          KEYCLOAK_SERVICE_CLIENT_SECRET=SERVICE_SECRET))
         user = {
-            'id': SUBJECT, 'username': 'fixture', 'firstName': 'Legal', 'lastName': 'Name',
+            'id': SUBJECT, 'username': 'current-username', 'firstName': 'Legal', 'lastName': 'Name',
             'email': 'kc@example.invalid',
             'attributes': {'postal_address': ['Keycloak street'], 'payment_reference': ['SO-123']},
         }
@@ -402,8 +405,12 @@ class Python3CompatibilityTest(unittest.TestCase):
         )) as get:
             page = self.client.get('/hub/profile')
             self.assertEqual(page.status_code, 200)
-            for text in ('Legal Name', 'kc@example.invalid', 'Keycloak street', 'SO-123', 'test@example.invalid'):
+            for text in ('current-username', 'Legal Name', 'kc@example.invalid', 'Keycloak street', 'SO-123',
+                         'You are a keyholder.', 'You have director access.', 'You are a remote member.'):
                 self.assertIn(text, page.text)
+            for text in ('test@example.invalid', 'Nickname', 'IRC Handle', 'Twitter', 'Github', '/hub/profile/edit'):
+                self.assertNotIn(text, page.text)
+            self.assertIn(f'href="{ISSUER}/account/"', page.text)
             post.assert_called_once_with(PROTOCOL + '/token', data={'grant_type': 'client_credentials'},
                                          auth=(SERVICE_CLIENT, SERVICE_SECRET), timeout=5, allow_redirects=False)
             get.assert_called_once_with('https://sso.example.invalid/admin/realms/test/users/' + SUBJECT,
@@ -412,8 +419,33 @@ class Python3CompatibilityTest(unittest.TestCase):
         with patch('keycloak.requests.post', side_effect=Timeout):
             page = self.client.get('/hub/profile')
             self.assertEqual(page.status_code, 200)
-            self.assertIn('Keycloak profile is currently unavailable.', page.text)
-            self.assertIn('test@example.invalid', page.text)
+            self.assertIn('Your personal details are currently unavailable.', page.text)
+            self.assertNotIn('test@example.invalid', page.text)
+            self.assertIn('You are a keyholder.', page.text)
+            self.assertIn(f'href="{ISSUER}/account/"', page.text)
+        self.assertEqual(self.client.get('/hub/profile/edit').status_code, 404)
+        self.assertEqual(self.client.post('/hub/profile/edit', data={'email': 'new@example.invalid'}).status_code, 404)
+        with closing(self.hub.get_db()) as db:
+            self.assertEqual(db.execute("SELECT email FROM member WHERE username='fixture'").fetchone()[0],
+                             'test@example.invalid')
+
+    def test_standing_order_uses_keycloak_payment_reference(self):
+        self.sign_in()
+        for path in ('/hub/setup_payment', '/hub/so_form'):
+            with self.subTest(path=path):
+                with patch('web.user_profile', return_value={'payment_reference': ' SO-123 '}) as profile:
+                    page = self.client.get(path)
+                    self.assertEqual(page.status_code, 200)
+                    self.assertIn('SO-123', page.text)
+                    self.assertNotIn('fixture', page.text)
+                    profile.assert_called_once_with(SUBJECT)
+                for missing in (None, {'payment_reference': ' '}):
+                    with patch('web.user_profile', return_value=missing):
+                        page = self.client.get(path)
+                        self.assertEqual(page.status_code, 200)
+                        self.assertIn('Your payment reference is unavailable.', page.text)
+                        self.assertNotIn('fixture', page.text)
+                        self.assertNotIn('Sort code', page.text)
 
     def test_identity_migration_preserves_data_and_enforces_uniqueness(self):
         from sqlite3 import IntegrityError
