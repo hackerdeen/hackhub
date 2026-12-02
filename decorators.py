@@ -1,6 +1,10 @@
 from functools import wraps
-from flask import session, redirect, abort
-from member import Member
+from time import time
+from flask import session, redirect, abort, request
+
+
+def is_director():
+    return 'username' in session and session.get('director_until', 0) > time()
 
 def login_required(f):
     @wraps(f)
@@ -15,14 +19,13 @@ def login_required(f):
 def admin_required(f):
     @wraps(f)
     def func(*args, **kwargs):
-        if 'username' in session:
-            user = Member(session["username"])
-            if user.is_admin():
-                return f(*args, **kwargs)
-            else:
-                return abort(403)
-        else:
-            return redirect("/hub/login")
+        if 'username' not in session:
+            return redirect('/hub/login')
+        if is_director():
+            return f(*args, **kwargs)
+        if 'director_until' in session and request.method in ('GET', 'HEAD'):
+            return redirect('/hub/login')
+        abort(403)
     func.__name__ = "admin_required"+f.__name__
     return func
 

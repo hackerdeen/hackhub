@@ -78,9 +78,11 @@ class Python3CompatibilityTest(unittest.TestCase):
                        (today.month, today.year))
             db.commit()
 
-    def sign_in(self):
+    def sign_in(self, director=False):
         with self.client.session_transaction() as session:
             session['username'] = 'fixture'
+            if director:
+                session['director_until'] = datetime.now(timezone.utc).timestamp() + 300
 
     def test_wsgi_and_schema(self):
         self.assertIs(self.application, self.hub.app)
@@ -117,7 +119,7 @@ class Python3CompatibilityTest(unittest.TestCase):
     def test_membership_pages_graph_and_year_rollover(self):
         from member import Member
 
-        self.sign_in()
+        self.sign_in(director=True)
         for path in ('/hub/', '/hub/profile', '/hub/payments', '/hub/status',
                      '/hub/admin', '/hub/admin/payment_dashboard', '/hub/admin/gaps',
                      '/hub/admin/members', '/hub/admin/applications', '/api/membership',
@@ -133,7 +135,7 @@ class Python3CompatibilityTest(unittest.TestCase):
             history = Member('fixture').payment_history(2)
         self.assertEqual([row[:2] for row in history], [(2025, 1), (2024, 12)])
 
-    def oidc_provider(self, stack, username='fixture', invalid=None):
+    def oidc_provider(self, stack, username='fixture', invalid=None, resources=None, invalid_access=None):
         from web import oidc
 
         key = RSAKey.generate_key(2048, parameters={'kid': 'fixture'})
@@ -187,7 +189,24 @@ class Python3CompatibilityTest(unittest.TestCase):
                     claims.update(nonce='wrong-nonce', nonce_supported=False)
                 elif invalid == 'username':
                     del claims['preferred_username']
-                body = {'access_token': 'synthetic-access-token', 'token_type': 'Bearer'}
+                access_claims = {
+                    'iss': ISSUER, 'azp': CLIENT_ID, 'sub': 'synthetic-subject',
+                    'aud': 'account', 'iat': now, 'exp': now + 3600,
+                }
+                if resources is not None:
+                    access_claims['resource_access'] = resources
+                if invalid_access == 'issuer':
+                    access_claims['iss'] = 'https://wrong.example.invalid'
+                elif invalid_access == 'client':
+                    access_claims['azp'] = 'wrong-client'
+                elif invalid_access == 'subject':
+                    access_claims['sub'] = 'wrong-subject'
+                elif invalid_access == 'expiry':
+                    access_claims.update(iat=now - 60, exp=now - 1)
+                access_key = (RSAKey.generate_key(2048, parameters={'kid': 'fixture'})
+                              if invalid_access == 'signature' else key)
+                access_token = jwt.encode({'alg': 'RS256', 'kid': 'fixture'}, access_claims, access_key)
+                body = {'access_token': access_token, 'token_type': 'Bearer'}
                 if invalid == 'no ID token':
                     body['userinfo'] = {'preferred_username': username}
                 else:
@@ -226,10 +245,6 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertEqual(transport.call_count, 3)
             with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
                 self.assertEqual(dict(session), {'username': 'fixture'})
-            self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).status_code, 200)
-            with closing(self.hub.get_db()) as db:
-                db.execute("UPDATE member SET adm=0 WHERE username='fixture'")
-                db.commit()
             self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).status_code, 403)
             self.assertEqual(self.oidc_callback(state).location, '/hub/login')
             self.assertEqual(transport.call_count, 3)
@@ -243,6 +258,63 @@ class Python3CompatibilityTest(unittest.TestCase):
             with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
                 self.assertEqual(dict(session), {})
             self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).location, '/hub/login')
+
+    def test_director_authorisation_and_revocation(self):
+        with closing(self.hub.get_db()) as db:
+            db.execute("UPDATE member SET adm=0 WHERE username='fixture'")
+            db.commit()
+        with ExitStack() as stack:
+            state, _ = self.oidc_provider(stack, resources={CLIENT_ID: {'roles': ['director']}})
+            self.assertEqual(self.oidc_callback(state).location, '/hub/')
+
+        def visit(path, method='GET'):
+            return self.client.open(path, method=method, base_url=LOGOUT_REDIRECT)
+
+        self.assertIn(b'Admin section', visit('/hub/').data)
+        self.assertEqual(visit('/hub/admin').status_code, 200)
+        self.assertEqual(visit('/hub/admin/payment_dashboard').status_code, 200)
+        with patch('admin.Member.add_payment') as add_payment:
+            response = self.client.post('/hub/admin/payment', base_url=LOGOUT_REDIRECT,
+                                        data={'username': 'fixture'})
+            self.assertEqual(response.location, '/hub/admin')
+            add_payment.assert_called_once()
+        with patch('admin.render_template', return_value='balance') as render:
+            self.assertEqual(visit('/hub/admin/balance').data, b'balance')
+            render.assert_called_once_with('admin_balance.html')
+        with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
+            expires = session['director_until']
+            self.assertLessEqual(expires - datetime.now(timezone.utc).timestamp(), 300)
+            self.assertEqual(set(session), {'username', 'director_until'})
+
+        with patch('decorators.time', return_value=expires), ExitStack() as stack:
+            self.assertNotIn(b'Admin section', visit('/hub/').data)
+            self.assertEqual(visit('/hub/admin/payment', 'POST').status_code, 403)
+            self.assertEqual(visit('/hub/admin/balance', 'POST').status_code, 403)
+            self.assertEqual(visit('/hub/admin').location, '/hub/login')
+            state, _ = self.oidc_provider(stack, resources={CLIENT_ID: {'roles': ['member']}})
+            self.assertEqual(self.oidc_callback(state).location, '/hub/')
+            self.assertEqual(visit('/hub/admin').status_code, 403)
+
+    def test_admin_denied_without_valid_director_role(self):
+        cases = [
+            ('no roles', None, None),
+            ('member', {CLIENT_ID: {'roles': ['member']}}, None),
+            ('other client', {'other-client': {'roles': ['director']}}, None),
+            ('malformed roles', {CLIENT_ID: {'roles': 'director'}}, None),
+        ]
+        cases.extend((error, {CLIENT_ID: {'roles': ['director']}}, error)
+                     for error in ('signature', 'issuer', 'client', 'subject', 'expiry'))
+        for label, resources, invalid_access in cases:
+            with self.subTest(label=label), ExitStack() as stack:
+                self.client = self.hub.app.test_client()
+                state, _ = self.oidc_provider(stack, resources=resources, invalid_access=invalid_access)
+                self.assertEqual(self.oidc_callback(state).location, '/hub/')
+                self.assertNotIn(b'Admin section', self.client.get('/hub/', base_url=LOGOUT_REDIRECT).data)
+                for rule in self.hub.app.url_map.iter_rules():
+                    if rule.rule.startswith('/hub/admin'):
+                        for method in rule.methods & {'GET', 'POST'}:
+                            response = self.client.open(rule.rule, method=method, base_url=LOGOUT_REDIRECT)
+                            self.assertEqual(response.status_code, 403, (rule.rule, method))
 
     def test_oidc_applicant(self):
         with ExitStack() as stack:
@@ -273,7 +345,7 @@ class Python3CompatibilityTest(unittest.TestCase):
                     self.assertNotIn('application_username', session)
 
     def test_ldap_approval(self):
-        self.sign_in()
+        self.sign_in(director=True)
         with closing(self.hub.get_db()) as db:
             db.execute("""INSERT INTO application (username, realname, nickname, email, address)
                           VALUES ('élise, test', 'Élise Test', 'élise', 'app@example.invalid', '')""")

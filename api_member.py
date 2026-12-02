@@ -20,7 +20,7 @@ from member import Member
 #            resp = jsonify('err', 'Unauthorised')
 #            resp.status = 401
 #            return resp
-#        if username == request.json['username'] or Member(request.json['username']).is_admin(): 
+#        if username == request.json['username']:
 #            m = Member(username)
 #            return jsonify({'result', m.get_profile()})
 #        else:

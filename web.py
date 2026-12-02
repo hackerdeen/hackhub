@@ -5,10 +5,12 @@ from status import Status, new_status
 from event import new_event, recent_events
 from bank import bank
 from door_code import new_code, add_url_code, url_codes, user_url_code
-from decorators import login_required
+from decorators import login_required, is_director
 from authlib.common.urls import add_params_to_uri
 from authlib.integrations.flask_client import OAuth, OAuthError
-from joserfc.errors import JoseError
+from joserfc import jwt
+from joserfc.errors import InvalidKeyIdError, JoseError
+from joserfc.jwk import KeySet
 from requests import RequestException
 from settings import (
     OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_CALLBACK_URL,
@@ -18,9 +20,11 @@ from payments import membership
 from contextlib import closing
 from copy import deepcopy
 import datetime
+from time import time
 import urllib.request, urllib.parse, urllib.error
 
 app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE='Lax')
+app.jinja_env.globals['is_director'] = is_director
 oidc = OAuth(app).register(
     'keycloak',
     client_id=OIDC_CLIENT_ID,
@@ -33,6 +37,37 @@ oidc = OAuth(app).register(
         'default_timeout': 10,
     },
 )
+
+def director_expiry(access_token, subject):
+    if not isinstance(access_token, str) or not subject:
+        return None
+    try:
+        try:
+            claims = jwt.decode(access_token, KeySet.import_key_set(oidc.fetch_jwk_set()),
+                                algorithms=['RS256']).claims
+        except InvalidKeyIdError:
+            claims = jwt.decode(access_token, KeySet.import_key_set(oidc.fetch_jwk_set(force=True)),
+                                algorithms=['RS256']).claims
+        jwt.JWTClaimsRegistry(
+            iss={'essential': True, 'value': OIDC_ISSUER},
+            # Keycloak identifies the client that received this token in azp.
+            azp={'essential': True, 'value': OIDC_CLIENT_ID},
+            sub={'essential': True, 'value': subject},
+            exp={'essential': True},
+            iat={'essential': True},
+        ).validate(claims)
+    except (JoseError, RequestException, ValueError):
+        return None
+
+    resources = claims.get('resource_access')
+    client = resources.get(OIDC_CLIENT_ID) if isinstance(resources, dict) else None
+    roles = client.get('roles') if isinstance(client, dict) else None
+    if isinstance(roles, list) and all(isinstance(role, str) for role in roles) and 'director' in roles:
+        # Obtain a fresh grant through Keycloak after at most five minutes.
+        expires = min(claims['exp'], claims['iat'] + 300)
+        if expires > time():
+            return expires
+    return None
 
 MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
           'August', 'September', 'October', 'November', 'December']
@@ -107,7 +142,8 @@ def hub_login_callback():
         return redirect('/hub/login')
     if not token.get('id_token'):
         return redirect('/hub/login')
-    user = token.get('userinfo', {}).get('preferred_username')
+    identity = token.get('userinfo', {})
+    user = identity.get('preferred_username')
     if not isinstance(user, str) or not user.strip():
         return redirect('/hub/login')
 
@@ -118,6 +154,9 @@ def hub_login_callback():
         session['application_username'] = user
         return redirect('/hub/apply-for-membership')
     session['username'] = user
+    expires = director_expiry(token.get('access_token'), identity.get('sub'))
+    if expires is not None:
+        session['director_until'] = expires
     return redirect('/hub/')
 
 @app.route('/hub/logout')

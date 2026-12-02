@@ -29,7 +29,7 @@
 {% block content %}{% endblock %}
 </div>
 <div id="footer">
-<p>Powered by HackHub. <a href="/hub/admin">Admin section</a>.</p>
+<p>Powered by HackHub.{% if is_director() %} <a href="/hub/admin">Admin section</a>.{% endif %}</p>
 </div>
 </div>
 </body>

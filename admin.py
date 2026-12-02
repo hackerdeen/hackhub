@@ -4,7 +4,7 @@ from member import Member, all_member, new_member, active_members
 from status import Status, new_status
 import settings
 import datetime, time
-from decorators import login_required, admin_required
+from decorators import admin_required
 from find_gaps import find_gaps
 
 @app.route('/hub/admin')
@@ -58,7 +58,7 @@ def admin_profile():
     if request.method == 'GET':
         return render_template('admin_profile_edit.html', profile=Member(request.args['u']).get_profile())
     elif request.method == 'POST':
-        updatable = ['realname', 'nickname', 'email', 'twitter', 'irc', 'github', 'address', 'key', 'adm', 'remote']
+        updatable = ['realname', 'nickname', 'email', 'twitter', 'irc', 'github', 'address', 'key', 'remote']
         update = {}
         for x in request.form:
             if x in updatable:
@@ -129,19 +129,13 @@ def admin_applications():
         return redirect('/hub/admin')
 
 @app.route('/hub/admin/balance', methods=['GET', 'POST'])
+@admin_required
 def admin_balance():
-    if 'username' in session:
-        user = Member(session['username'])
-        if not user.is_admin():
-            abort(403)
-        if request.method == 'GET':
-            return render_template('admin_balance.html')
-        elif request.method == 'POST':
-            # update stuff
-
-            pass
-    else:
-        return redirect('/hub/login')
+    if request.method == 'GET':
+        return render_template('admin_balance.html')
+    elif request.method == 'POST':
+        # update stuff
+        pass
 
 
 @app.route('/hub/admin/behind')

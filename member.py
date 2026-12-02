@@ -99,9 +99,6 @@ class Member:
                 res.append((year, month, month_str, "gap"))
         return res
                 
-    def is_admin(self):
-        return self.profile['adm']
-    
     def is_keyholder(self):
         return self.profile['key']
 

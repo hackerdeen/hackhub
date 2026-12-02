@@ -84,6 +84,18 @@ For this isolated development deployment, the validated ID token's
 without a matching member can apply for membership. Generate a fresh
 `SECRET_KEY` when switching this deployment to OIDC to expire existing sessions.
 
+In Keycloak, open **Clients → hackhub-dev → Client scopes → Evaluate** and
+preview the **access token** for a user. Check `resource_access.hackhub-dev.roles`
+for `member` for Members and `director` for Directors. Keep the client-role
+mapper enabled for access tokens and use RS256 access-token signatures.
+Only `director` grants admin and financial access. SQLite still controls
+membership and retains the legacy `adm` column for compatibility.
+
+Director access expires at the earlier of the access token expiry and five
+minutes after issuance. Opening an admin URL after expiry starts a new
+Keycloak authorisation flow. Expired grants cannot authorise writes. Existing
+sessions acquire director access on their next sign-in.
+
 | Integration | Settings |
 |---|---|
 | MQTT (v5, TLS) | `MQTT_BROKER`, `MQTT_BROKER_PORT` (int), `MQTT_BROKER_USER`, `MQTT_BROKER_PW` |
@@ -110,7 +122,7 @@ For a **new database only**, with `SQLITE_DB` pointing to a nonexistent file:
 sudo -u hackhub .venv/bin/python -c 'from hackhub import init_db, new_status; init_db(); new_status(0, "Space closed", "hackhub")'
 ```
 
-Seed an initial administrator in the new database (`member.adm = 1`, username matching the OIDC `preferred_username`). Never initialise a restored database.
+Never initialise a restored database.
 
 ## Apache
 
@@ -181,7 +193,7 @@ Verify with `PRAGMA integrity_check;`. Retain protected off-host copies of the d
 ## Known issues
 
 - Membership termination/reinstatement needs an administrative workflow; audit access revocation across all door mechanisms.
-- Audit admin route authorisation (including balance), CSRF, state-changing GETs, session cookies and public APIs.
+- Audit CSRF, state-changing GETs, session cookies and public APIs.
 - Invalidate old door credentials and rotate exposed secrets before public deployment. Redact OIDC callback query strings, status tokens and door codes from Apache/proxy logs.
 - LDAP approval commits SQLite before the directory update; direct LDAP integration is a candidate for removal.
 - Balance template/POST and `Member.add_bank_payment` are incomplete.
