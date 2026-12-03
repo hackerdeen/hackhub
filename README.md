@@ -150,6 +150,25 @@ sudo -u hackhub .venv/bin/python -c 'from hackhub import init_db, new_status; in
 
 Never initialise a restored database.
 
+## Company Records
+
+Directors can open **Admin → Company Records** to review or export the member
+register. HackHub uses approval, cessation and reinstatement records for dates.
+Unknown registration dates stay blank in CSV. The register flags unavailable
+Keycloak data, unlinked accounts and discrepancies with local membership.
+Allow the service account to read user profiles, effective client roles and
+membership in the configured groups.
+
+**Save archival snapshot** captures the register in SQLite and downloads a
+CSV. Saved snapshots are downloadable without Keycloak. Keep the database
+and backups access-restricted, and store downloaded CSVs securely.
+
+Back up SQLite and run this migration before restarting Apache:
+
+```sh
+sudo -u hackhub .venv/bin/python -c 'import hackhub; from company_records import migrate_company_records; migrate_company_records()'
+```
+
 ## Membership applications
 
 Applicants confirm eligibility and agreement to the Articles using their

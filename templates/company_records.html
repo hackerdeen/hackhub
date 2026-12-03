@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Company Records{% endblock %}
+{% block content %}
+<h2>Company Records</h2>
+<h3>Register of members</h3>
+<p><a href="{{ url_for('admin_requiredexport_member_register') }}">Download register CSV</a></p>
+<form action="{{ url_for('admin_requiredcapture_member_register') }}" method="post">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <button type="submit">Save archival snapshot and download CSV</button>
+</form>
+
+<h4>Current members</h4>
+<table>
+    <thead><tr><th>Member</th><th>Legal name</th><th>Postal address</th><th>Email</th><th>Registration date</th><th>Classification</th><th>Review</th></tr></thead>
+    <tbody>
+    {% for row in rows if row.status == 'Current' %}
+    <tr>
+        <td>{{ row.username }}</td>
+        <td>{{ row.legal_name or 'Unrecorded' }}</td>
+        <td>{{ row.postal_address|nl2br if row.postal_address else 'Unrecorded' }}</td>
+        <td>{{ row.email or 'Unrecorded' }}</td>
+        <td>{{ row.registration_date or 'Unrecorded' }}
+            {% if row.period_start_date and row.period_start_date != row.registration_date %}
+            <br>Current period began {{ row.period_start_date }}
+            {% endif %}</td>
+        <td>{{ row.classification|capitalize if row.classification else 'Unavailable' }}
+            {% if row.classification != row.local_type %}<br>Local record: {{ row.local_type|capitalize }}{% endif %}</td>
+        <td>{% if row.issues %}<ul>{% for issue in row.issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endif %}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="7">No current members are recorded.</td></tr>
+    {% endfor %}
+    </tbody>
+</table>
+
+<h4>Former members and previous membership periods</h4>
+<table>
+    <thead><tr><th>Member</th><th>Legal name</th><th>Period began</th><th>Membership ceased</th><th>Reinstated</th><th>Review</th></tr></thead>
+    <tbody>
+    {% for row in rows if row.status == 'Ceased' %}
+    <tr>
+        <td>{{ row.username }}</td>
+        <td>{{ row.legal_name or 'Unrecorded' }}</td>
+        <td>{{ row.period_start_date or 'Unrecorded' }}</td>
+        <td>{{ row.cessation_date or 'Unrecorded' }}</td>
+        <td>{{ row.reinstatement_date or '—' }}</td>
+        <td>{% if row.issues %}<ul>{% for issue in row.issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endif %}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="6">No ceased membership periods are recorded.</td></tr>
+    {% endfor %}
+    </tbody>
+</table>
+
+<h4>Archival snapshots</h4>
+<ul>
+{% for snapshot in snapshots %}
+    <li><a href="{{ url_for('admin_requireddownload_member_register', snapshot_id=snapshot.id) }}">Download snapshot {{ snapshot.id }}</a>
+         · {{ snapshot.captured_at|ts2readable }} · {{ snapshot.captured_by }}</li>
+{% else %}
+    <li>No snapshots saved.</li>
+{% endfor %}
+</ul>
+{% endblock %}

@@ -87,6 +87,7 @@ from api_irc import *
 from api_sms import *
 from web import *
 from admin import *
+import company_records
 
 from filters import *
 

@@ -188,11 +188,14 @@ def change_membership(db, username, reinstate, reason, director):
         """, (timestamp, reason, director, username)).rowcount
     else:
         changed = db.execute("""
-            INSERT INTO dismembered (user, timestamp, reason, terminated_by)
-            SELECT ?, ?, ?, ? WHERE NOT EXISTS (
+            INSERT INTO dismembered (user, timestamp, reason, terminated_by, register_name)
+            SELECT ?, ?, ?, ?, COALESCE(
+                (SELECT NULLIF(legal_name, '') FROM member_register_details WHERE username=?),
+                (SELECT NULLIF(realname, '') FROM member WHERE username=?)
+            ) WHERE NOT EXISTS (
                 SELECT 1 FROM dismembered WHERE user=? AND date_reset IS NULL
             )
-        """, (username, timestamp, reason, director, username)).rowcount
+        """, (username, timestamp, reason, director, username, username, username)).rowcount
     if changed:
         revoke_door_credentials(db, username, timestamp)
     return bool(changed)

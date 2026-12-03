@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -9,14 +11,13 @@ class KeycloakSyncError(Exception):
     pass
 
 
-def _user_api(subject):
+def _service_session():
     client_id = getattr(settings, 'KEYCLOAK_SERVICE_CLIENT_ID', '')
     secret = getattr(settings, 'KEYCLOAK_SERVICE_CLIENT_SECRET', '')
     issuer = settings.OIDC_ISSUER
     base, separator, realm = issuer.rpartition('/realms/')
     if (not client_id or not secret or not separator or not realm or '/' in realm
-            or urlsplit(issuer).scheme != 'https'
-            or not subject or subject in ('.', '..')):
+            or urlsplit(issuer).scheme != 'https'):
         raise KeycloakSyncError('Keycloak service configuration or linked identity is missing.')
     try:
         token = requests.post(
@@ -32,8 +33,14 @@ def _user_api(subject):
     except (requests.RequestException, ValueError, KeyError, TypeError):
         raise KeycloakSyncError('Keycloak service authentication was unavailable.') from None
 
-    root = f'{base}/admin/realms/{realm}/users/{quote(subject, safe="")}'
-    headers = {'Authorization': f'Bearer {access_token}'}
+    return f'{base}/admin/realms/{realm}/users', {'Authorization': f'Bearer {access_token}'}
+
+
+def _user_api(subject, service_session=None):
+    if not subject or subject in ('.', '..'):
+        raise KeycloakSyncError('Linked Keycloak identity is missing.')
+    users_url, headers = service_session or _service_session()
+    root = f'{users_url}/{quote(subject, safe="")}'
 
     def request(method, suffix, operation, **kwargs):
         try:
@@ -146,7 +153,45 @@ def user_classification(subject):
 
 def user_profile(subject):
     """Read a user by Keycloak ID. Return None when the profile is unavailable."""
-    user = _user_data(subject)
+    return _profile(_user_data(subject), subject)
+
+
+def register_keycloak_details(subjects):
+    if not subjects:
+        return {}
+    try:
+        service_session = _service_session()
+    except KeycloakSyncError:
+        return {}
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = executor.map(partial(_register_user, service_session=service_session), subjects)
+        return dict(zip(subjects, results))
+
+
+def _register_user(subject, service_session):
+    try:
+        request = _user_api(subject, service_session)
+    except KeycloakSyncError:
+        return None, None, None
+
+    def get(path):
+        try:
+            return request(requests.get, path, 'Keycloak register lookup')
+        except KeycloakSyncError:
+            return None
+
+    profile = _profile(get(''), subject)
+    client = settings.KEYCLOAK_OIDC_CLIENT_UUID.strip()
+    roles = get(f'/role-mappings/clients/{quote(client, safe="")}/composite') if client else None
+    role_names = {role['name'] for role in roles} if _valid_roles(roles, client) else None
+    groups = get('/groups')
+    group_ids = ({group['id'] for group in groups} if isinstance(groups, list) and all(
+        isinstance(group, dict) and isinstance(group.get('id'), str) for group in groups
+    ) else None)
+    return profile, role_names, group_ids
+
+
+def _profile(user, subject):
     if not isinstance(user, dict) or user.get('id') != subject:
         return None
     attributes = user.get('attributes')

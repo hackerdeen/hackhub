@@ -1,5 +1,7 @@
 
 DROP TABLE IF EXISTS membership_sync;
+DROP TABLE IF EXISTS member_register_details;
+DROP TABLE IF EXISTS member_register_snapshots;
 
 drop table if exists member;
 create table member (
@@ -85,7 +87,23 @@ CREATE TABLE dismembered (
        date_reset integer, -- UNIX timestamp
        reason_reset text,
        terminated_by text,
-       reinstated_by text
+       reinstated_by text,
+       register_name text
+);
+
+CREATE TABLE member_register_details (
+    username TEXT PRIMARY KEY REFERENCES member(username),
+    legal_name TEXT NOT NULL,
+    postal_address TEXT NOT NULL,
+    email TEXT NOT NULL,
+    verified_at INTEGER NOT NULL
+);
+
+CREATE TABLE member_register_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    captured_at INTEGER NOT NULL,
+    captured_by TEXT NOT NULL,
+    register_json TEXT NOT NULL
 );
 
 DROP TABLE IF EXISTS door_codes;

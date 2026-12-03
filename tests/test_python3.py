@@ -1,4 +1,5 @@
 import base64
+import csv
 from contextlib import ExitStack, closing
 from datetime import date, datetime, timezone
 from hashlib import sha256
@@ -102,7 +103,8 @@ class Python3CompatibilityTest(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence'")}
             self.assertEqual(tables, {'member', 'payment', 'status', 'events', 'treasurer',
                                      'balance', 'dismembered', 'door_codes', 'email_events',
-                                     'email_prefs', 'application', 'url_codes', 'membership_sync'})
+                                     'email_prefs', 'application', 'url_codes', 'membership_sync',
+                                     'member_register_details', 'member_register_snapshots'})
         with self.assertRaises(FileExistsError):
             self.hub.init_db()
 
@@ -324,7 +326,8 @@ class Python3CompatibilityTest(unittest.TestCase):
                 for rule in self.hub.app.url_map.iter_rules():
                     if rule.rule.startswith('/hub/admin'):
                         for method in rule.methods & {'GET', 'POST'}:
-                            response = self.client.open(rule.rule, method=method, base_url=LOGOUT_REDIRECT)
+                            path = re.sub(r'<int:[^>]+>', '1', rule.rule)
+                            response = self.client.open(path, method=method, base_url=LOGOUT_REDIRECT)
                             self.assertEqual(response.status_code, 403, (rule.rule, method))
 
     def test_oidc_applicant(self):
@@ -966,9 +969,149 @@ class Python3CompatibilityTest(unittest.TestCase):
         migrate_membership()
         with closing(self.hub.get_db()) as db:
             period = db.execute("SELECT * FROM dismembered").fetchone()
-            self.assertEqual(tuple(period)[1:], ('fixture', 10, 'Original reason', 20, 'Original reinstatement', None, None))
+            self.assertEqual(tuple(period[key] for key in (
+                'user', 'timestamp', 'reason', 'date_reset', 'reason_reset', 'terminated_by', 'reinstated_by',
+            )), ('fixture', 10, 'Original reason', 20, 'Original reinstatement', None, None))
             self.assertEqual(db.execute("SELECT count(*) FROM url_codes").fetchone()[0], 0)
             self.assertIsNotNone(db.execute("SELECT used FROM door_codes").fetchone()[0])
+
+    def test_company_register_and_snapshot(self):
+        path = '/hub/admin/company-records'
+        self.sign_in(director=True)
+        with closing(self.hub.get_db()) as db:
+            db.execute("""
+                INSERT INTO application (accepted, username, realname, nickname, email, address,
+                    oidc_issuer, oidc_subject, membership_type, decided_at)
+                VALUES (1, 'former-keycloak-name', 'Old Legal Name', '', '', '', ?, ?, 'remote',
+                    unixepoch('2024-01-02'))
+            """, (ISSUER, SUBJECT))
+            db.execute("""
+                INSERT INTO member (username, realname, nickname, email, address, key, adm, remote)
+                VALUES ('unlinked', 'Unlinked Member', '', '', 'Stored Address', 0, 0, 0)
+            """)
+            db.execute("""
+                INSERT INTO dismembered (user, timestamp, reason, date_reset, register_name)
+                VALUES ('fixture', unixepoch('2024-04-03'), 'Ended', unixepoch('2024-07-04'), 'Historic Recorded Name'),
+                       ('deleted', unixepoch('2024-05-05'), 'Ended', NULL, 'Deleted Account Name')
+            """)
+            db.commit()
+        profile = {'legal_name': '=Current Legal Name', 'postal_address': 'Keycloak Street\nAberdeen',
+                   'email': 'current@example.invalid'}
+        with patch.multiple('company_records.settings', KEYCLOAK_MEMBERS_GROUP_UUID='standard-id',
+                            KEYCLOAK_REMOTE_GROUP_UUID='remote-id', KEYCLOAK_DIRECTORS_GROUP_UUID='director-id'), patch(
+            'company_records.register_keycloak_details', return_value={SUBJECT: (profile, {'member'}, {'standard-id'})},
+        ) as lookup:
+            page = self.client.get(path)
+            self.assertEqual(page.status_code, 200)
+            self.assertIn('no-store', page.headers['Cache-Control'])
+            for value in ('Current Legal Name', 'Keycloak Street', 'current@example.invalid', 'Historic Recorded Name',
+                          'Deleted Account Name', 'Unlinked Member', 'No linked identity', 'Registration date unrecorded',
+                          'Keycloak roles disagree', 'Keycloak groups disagree', '2024-07-04'):
+                self.assertIn(value, page.text)
+            lookup.assert_called_once_with([SUBJECT])
+            export = self.client.get(path + '/register.csv')
+            self.assertIn('attachment', export.headers['Content-Disposition'])
+            self.assertIn('no-store', export.headers['Cache-Control'])
+            rows = list(csv.DictReader(export.text.splitlines(keepends=True)))
+            by_period = {(row['username'], row['status']): row for row in rows}
+            self.assertEqual(by_period['fixture', 'Ceased']['registration_date'], '2024-01-02')
+            self.assertEqual(by_period['fixture', 'Ceased']['cessation_date'], '2024-04-03')
+            self.assertEqual(by_period['fixture', 'Ceased']['reinstatement_date'], '2024-07-04')
+            current = by_period['fixture', 'Current']
+            self.assertEqual(current['registration_date'], '2024-01-02')
+            self.assertEqual(current['period_start_date'], '2024-07-04')
+            self.assertEqual(current['classification'], 'standard')
+            self.assertEqual(current['local_type'], 'remote')
+            self.assertEqual(current['legal_name'], "'=Current Legal Name")
+            self.assertEqual(current['postal_address'], 'Keycloak Street\nAberdeen')
+            self.assertEqual(by_period['unlinked', 'Current']['registration_date'], '')
+
+            self.assertEqual(self.client.post(path + '/snapshots').status_code, 403)
+            csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)[1]
+            captured = self.client.post(path + '/snapshots', data={'csrf_token': csrf})
+            self.assertEqual(captured.status_code, 303)
+
+        with patch('company_records.register_keycloak_details', return_value={}) as lookup:
+            archive = self.client.get(captured.location)
+            self.assertEqual(archive.text, export.text)
+            self.assertIn('no-store', archive.headers['Cache-Control'])
+            lookup.assert_not_called()
+            page = self.client.get(path)
+            self.assertIn('Current Keycloak personal details unavailable', page.text)
+            self.assertIn('Stored legal name', page.text)
+            self.assertIn('Current Legal Name', page.text)
+            self.assertIn('Current classification unavailable', page.text)
+            self.assertIn('Download snapshot 1', page.text)
+
+        self.sign_in(director=False)
+        with self.client.session_transaction() as session:
+            session.pop('director_until', None)
+        for protected in (path, path + '/register.csv', captured.location):
+            self.assertEqual(self.client.get(protected).status_code, 403)
+        self.assertEqual(self.client.post(path + '/snapshots', data={'csrf_token': csrf}).status_code, 403)
+
+    def test_register_keycloak_lookup_uses_one_service_token(self):
+        from keycloak import register_keycloak_details
+
+        client_uuid = '404d3839-2fe1-4c40-b305-05ca317123ff'
+        root = 'https://sso.example.invalid/admin/realms/test/users/'
+        roles_path = f'/role-mappings/clients/{client_uuid}/composite'
+        responses = {
+            root + SUBJECT: {'id': SUBJECT, 'firstName': 'Legal', 'lastName': 'Name'},
+            root + SUBJECT + roles_path: [
+                {'name': 'remote', 'clientRole': True, 'containerId': client_uuid},
+            ],
+            root + SUBJECT + '/groups': [{'id': 'remote-group'}],
+        }
+
+        def get(url, **kwargs):
+            self.assertEqual(kwargs, {'headers': {'Authorization': 'Bearer synthetic-service-token'},
+                                      'timeout': 5, 'allow_redirects': False})
+            if url in responses:
+                return Mock(status_code=200, json=Mock(return_value=responses[url]))
+            return Mock(status_code=404)
+
+        with patch.multiple('keycloak.settings', KEYCLOAK_OIDC_CLIENT_UUID=client_uuid,
+                            KEYCLOAK_SERVICE_CLIENT_ID=SERVICE_CLIENT,
+                            KEYCLOAK_SERVICE_CLIENT_SECRET=SERVICE_SECRET), patch(
+            'keycloak.requests.post', return_value=Mock(status_code=200, json=Mock(
+                return_value={'access_token': 'synthetic-service-token'},
+            )),
+        ) as post, patch('keycloak.requests.get', side_effect=get):
+            details = register_keycloak_details([SUBJECT, 'deleted-subject'])
+            profile, roles, groups = details[SUBJECT]
+            self.assertEqual(profile['legal_name'], 'Legal Name')
+            self.assertEqual((roles, groups), ({'remote'}, {'remote-group'}))
+            self.assertEqual(details['deleted-subject'], (None, None, None))
+            post.assert_called_once()
+
+    def test_company_register_migration_and_cessation_name(self):
+        from company_records import migrate_company_records
+        from member import change_membership
+
+        with closing(self.hub.get_db()) as db:
+            db.execute("DROP TABLE member_register_details")
+            db.execute("DROP TABLE member_register_snapshots")
+            db.execute("ALTER TABLE dismembered DROP COLUMN register_name")
+            db.execute("""
+                INSERT INTO dismembered (user, timestamp, reason, date_reset)
+                VALUES ('fixture', 10, 'Legacy cessation', 20)
+            """)
+            db.commit()
+        migrate_company_records()
+        migrate_company_records()
+        with self.hub.write_transaction() as db:
+            row = db.execute("SELECT timestamp, date_reset, register_name FROM dismembered").fetchone()
+            self.assertEqual(tuple(row), (10, 20, None))
+            db.execute("""
+                INSERT INTO member_register_details (username, legal_name, postal_address, email, verified_at)
+                VALUES ('fixture', 'Last Verified Name', 'Last Address', 'last@example.invalid', unixepoch())
+            """)
+            self.assertTrue(change_membership(db, 'fixture', False, 'Resigned', 'director'))
+            db.execute("UPDATE member SET realname='Different Name', oidc_subject=NULL WHERE username='fixture'")
+            self.assertEqual(db.execute("""
+                SELECT register_name FROM dismembered WHERE user='fixture' AND date_reset IS NULL
+            """).fetchone()[0], 'Last Verified Name')
 
     def test_mqtt_callbacks_and_wisdom_without_network(self):
         import paho.mqtt.client as mqtt
