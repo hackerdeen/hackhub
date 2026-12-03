@@ -1,5 +1,7 @@
 
 DROP TABLE IF EXISTS membership_sync;
+DROP TABLE IF EXISTS treasurer_appointments;
+DROP TABLE IF EXISTS director_appointments;
 DROP TABLE IF EXISTS member_register_details;
 DROP TABLE IF EXISTS member_register_snapshots;
 
@@ -30,6 +32,35 @@ CREATE TABLE membership_sync (
     director_after INTEGER NOT NULL DEFAULT 0,
     error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS director_appointments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        member_id INTEGER NOT NULL REFERENCES member(id),
+        appointed_on TEXT NOT NULL,
+        appointed_by TEXT NOT NULL,
+        appointment_recorded_at INTEGER NOT NULL,
+        ceased_on TEXT,
+        ceased_by TEXT,
+        cessation_recorded_at INTEGER,
+        register_name TEXT
+    );
+
+CREATE UNIQUE INDEX IF NOT EXISTS current_director_appointment
+        ON director_appointments (member_id) WHERE ceased_on IS NULL;
+
+CREATE TABLE IF NOT EXISTS treasurer_appointments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        director_appointment_id INTEGER NOT NULL REFERENCES director_appointments(id),
+        appointed_on TEXT NOT NULL,
+        appointed_by TEXT NOT NULL,
+        appointment_recorded_at INTEGER NOT NULL,
+        ceased_on TEXT,
+        ceased_by TEXT,
+        cessation_recorded_at INTEGER
+    );
+
+CREATE UNIQUE INDEX IF NOT EXISTS current_treasurer_appointment
+        ON treasurer_appointments ((1)) WHERE ceased_on IS NULL;
 
 drop table if exists payment;
 create table payment (
@@ -103,7 +134,8 @@ CREATE TABLE member_register_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     captured_at INTEGER NOT NULL,
     captured_by TEXT NOT NULL,
-    register_json TEXT NOT NULL
+    register_json TEXT NOT NULL,
+    register_type TEXT NOT NULL DEFAULT 'members'
 );
 
 DROP TABLE IF EXISTS door_codes;

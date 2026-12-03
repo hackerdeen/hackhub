@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}Register of directors{% endblock %}
+{% block content %}
+<h2>Company Records</h2>
+<p><a href="/hub/admin/company-records">Register of members</a></p>
+<h3>Register of directors</h3>
+{% set current = rows|selectattr('status', 'equalto', 'Current')|list %}
+{% if current|length != 5 %}
+<p role="alert">HackHub records {{ current|length }} current directors. The expected number is five.</p>
+{% endif %}
+{% if not current|selectattr('treasurer', 'equalto', 'Yes')|list %}
+<p role="alert">No current treasurer appointment is recorded.</p>
+{% endif %}
+{% if unavailable %}
+<p role="alert">The Directors or Treasurer group list could not be verified in Keycloak.</p>
+{% endif %}
+{% if unrecorded %}
+<p role="alert">Keycloak group members missing a current formal director appointment:</p>
+<ul>{% for name in unrecorded %}<li>{{ name }}</li>{% endfor %}</ul>
+{% endif %}
+<p>Record formal decisions here. Resolve group discrepancies in Keycloak. Treasurer subgroup membership also confers director access. When directorship ceases, check both groups and any direct director role assignments.</p>
+
+<p><a href="{{ url_for('admin_requiredexport_director_register') }}">Download director register CSV</a></p>
+<form action="{{ url_for('admin_requiredcapture_director_register') }}" method="post">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <button type="submit">Save archival snapshot and download CSV</button>
+</form>
+
+<h4>Record an appointment or cessation</h4>
+<form method="post">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label>Member
+        <select name="member_id" required>
+            <option value="">Select an active member</option>
+            {% for member in members %}<option value="{{ member.id }}">{{ member.realname }} ({{ member.username }})</option>{% endfor %}
+        </select>
+    </label>
+    <label>Change
+        <select name="action" required>
+            <option value="appoint">Appoint director</option>
+            <option value="reappoint">Record AGM reappointment</option>
+            <option value="cease">End directorship</option>
+            <option value="appoint-treasurer">Appoint treasurer</option>
+            <option value="cease-treasurer">End treasurer office</option>
+        </select>
+    </label>
+    <label>Effective date <input type="date" name="effective" required></label>
+    <button type="submit">Record change</button>
+</form>
+<p>Record the actual effective date within 28 days of the change. An AGM reappointment closes the previous director term and any associated treasurer term. Record any new treasurer appointment separately.</p>
+
+{% for status in ('Current', 'Former') %}
+<h4>{{ status }} directors{% if status == 'Former' %} and previous appointments{% endif %}</h4>
+<table>
+    <thead><tr><th>Name</th>{% if status == 'Current' %}<th>Postal address</th><th>Email</th>{% endif %}
+        <th>Appointed</th>{% if status == 'Former' %}<th>Ceased</th>{% endif %}
+        <th>{{ 'Current treasurer' if status == 'Current' else 'Served as treasurer' }}</th><th>Review</th></tr></thead>
+    <tbody>
+    {% for row in rows if row.status == status %}
+    <tr>
+        <td>{{ row.legal_name or 'Unrecorded' }} ({{ row.username }})</td>
+        {% if status == 'Current' %}
+        <td>{{ row.postal_address|nl2br if row.postal_address else 'Unrecorded' }}</td>
+        <td>{{ row.email or 'Unrecorded' }}</td>
+        {% endif %}
+        <td>{{ row.appointment_date }}<br>Recorded {{ row.appointment_recorded_at }} by {{ row.appointed_by }}</td>
+        {% if status == 'Former' %}<td>{{ row.cessation_date }}<br>Recorded {{ row.cessation_recorded_at }} by {{ row.ceased_by }}</td>{% endif %}
+        <td>{{ row.treasurer }}{% if row.treasurer_periods %}<details><summary>Office history</summary>{{ row.treasurer_periods }}</details>{% endif %}</td>
+        <td>{% if row.issues %}<ul>{% for issue in row.issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endif %}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="{{ 7 if status == 'Current' else 5 }}">No appointments recorded.</td></tr>
+    {% endfor %}
+    </tbody>
+</table>
+{% endfor %}
+
+<h4>Archival snapshots</h4>
+<ul>
+{% for snapshot in snapshots %}
+    <li><a href="{{ url_for('admin_requireddownload_director_register', snapshot_id=snapshot.id) }}">Download snapshot {{ snapshot.id }}</a>
+         · {{ snapshot.captured_at|ts2readable }} · {{ snapshot.captured_by }}</li>
+{% else %}
+    <li>No snapshots saved.</li>
+{% endfor %}
+</ul>
+{% endblock %}

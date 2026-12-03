@@ -10,18 +10,26 @@ def has_member_session():
     return 'username' in session and session.get('oidc_issuer') == OIDC_ISSUER and 'oidc_subject' in session
 
 
-def is_director():
+def is_director(db=None):
     if not has_member_session() or session.get('director_until', 0) <= time():
         return False
     from hackhub import get_db
     from member import is_active_member
 
-    with closing(get_db()) as db:
-        username = session['username']
-        if not is_active_member(db, username):
-            return False
-        sync = db.execute("SELECT revoke_director, director_after FROM membership_sync WHERE username=?",
-                          (username,)).fetchone()
+    if db is None:
+        with closing(get_db()) as connection:
+            return is_director(connection)
+    username = session['username']
+    if not is_active_member(db, username):
+        return False
+    appointment = db.execute("""
+        SELECT a.ceased_on FROM director_appointments AS a JOIN member ON member.id=a.member_id
+        WHERE member.username=? ORDER BY a.appointed_on DESC, a.id DESC LIMIT 1
+    """, (username,)).fetchone()
+    if appointment is not None and appointment['ceased_on'] is not None:
+        return False
+    sync = db.execute("SELECT revoke_director, director_after FROM membership_sync WHERE username=?",
+                      (username,)).fetchone()
     return sync is None or (not sync['revoke_director'] and
                             (not sync['director_after'] or session.get('director_issued_at', 0) > sync['director_after']))
 

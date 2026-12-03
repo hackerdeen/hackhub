@@ -169,6 +169,22 @@ Back up SQLite and run this migration before restarting Apache:
 sudo -u hackhub .venv/bin/python -c 'import hackhub; from company_records import migrate_company_records; migrate_company_records()'
 ```
 
+### Register of directors
+
+Open **Company Records → Register of directors** to record appointments,
+cessations and AGM reappointments using their actual effective dates. The
+register flags changes entered more than 28 days after their effective date.
+Reappointment closes the old term and any associated treasurer term. Record
+any new treasurer term separately. Former appointments remain in the register
+and snapshots independently of Keycloak.
+
+Set `KEYCLOAK_TREASURER_GROUP_UUID` to the Treasurer subgroup of Directors.
+The service account needs read access to both group rosters. Apply office
+group changes manually in Keycloak. Existing Keycloak directors can record
+their initial formal appointments. A recorded cessation blocks HackHub
+admin access immediately, even while the Keycloak role is still effective.
+Rerun the Company Records migration above on installations with an existing member register.
+
 ## Membership applications
 
 Applicants confirm eligibility and agreement to the Articles using their

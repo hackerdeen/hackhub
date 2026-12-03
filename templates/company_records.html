@@ -2,6 +2,7 @@
 {% block title %}Company Records{% endblock %}
 {% block content %}
 <h2>Company Records</h2>
+<p><a href="/hub/admin/company-records/directors">Register of directors</a></p>
 <h3>Register of members</h3>
 <p><a href="{{ url_for('admin_requiredexport_member_register') }}">Download register CSV</a></p>
 <form action="{{ url_for('admin_requiredcapture_member_register') }}" method="post">

@@ -197,6 +197,11 @@ def change_membership(db, username, reinstate, reason, director):
             )
         """, (username, timestamp, reason, director, username, username, username)).rowcount
     if changed:
+        if not reinstate:
+            from offices import end_directorship, office_date
+
+            member_id = db.execute("SELECT id FROM member WHERE username=?", (username,)).fetchone()[0]
+            end_directorship(db, member_id, office_date(timestamp).isoformat(), director, timestamp)
         revoke_door_credentials(db, username, timestamp)
     return bool(changed)
 

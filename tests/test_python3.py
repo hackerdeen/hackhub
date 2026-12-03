@@ -104,7 +104,8 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertEqual(tables, {'member', 'payment', 'status', 'events', 'treasurer',
                                      'balance', 'dismembered', 'door_codes', 'email_events',
                                      'email_prefs', 'application', 'url_codes', 'membership_sync',
-                                     'member_register_details', 'member_register_snapshots'})
+                                     'member_register_details', 'member_register_snapshots',
+                                     'director_appointments', 'treasurer_appointments'})
         with self.assertRaises(FileExistsError):
             self.hub.init_db()
 
@@ -1112,6 +1113,151 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertEqual(db.execute("""
                 SELECT register_name FROM dismembered WHERE user='fixture' AND date_reset IS NULL
             """).fetchone()[0], 'Last Verified Name')
+
+    def test_director_register_offices_and_access_revocation(self):
+        self.sign_in(director=True)
+        path = '/hub/admin/company-records/directors'
+        with self.hub.write_transaction() as db:
+            member_id = db.execute("""
+                INSERT INTO member (username, realname, nickname, email, address, key, adm, remote,
+                                    oidc_issuer, oidc_subject)
+                VALUES ('office-member', 'Stored Director', '', '', '', 0, 0, 0, ?, 'office-subject')
+            """, (ISSUER,)).lastrowid
+        remote_profile = {'legal_name': 'Keycloak Director', 'email': 'director@example.invalid',
+                          'postal_address': 'Director Street'}
+        info = {'office-subject': (remote_profile, {'director'}, {'treasurer-group'})}
+        groups = {'directors-group': {}, 'treasurer-group': {'office-subject': 'office-member',
+                                                           'unknown': 'unrecorded-keycloak-director'}}
+        with patch.multiple('company_records.settings', KEYCLOAK_DIRECTORS_GROUP_UUID='directors-group',
+                            KEYCLOAK_TREASURER_GROUP_UUID='treasurer-group'), patch(
+            'company_records.register_keycloak_details', return_value=info,
+        ), patch('company_records.group_register_members', return_value=groups):
+            page = self.client.get(path)
+            self.assertIn('No current treasurer appointment', page.text)
+            self.assertIn('The expected number is five', page.text)
+            self.assertIn('unrecorded-keycloak-director', page.text)
+            csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)[1]
+
+            def record(action, effective, target=member_id, token=csrf):
+                return self.client.post(path, data={'csrf_token': token, 'action': action,
+                                                    'member_id': target, 'effective': effective})
+
+            self.assertEqual(record('appoint', '2024-01-01', token='wrong').status_code, 403)
+            self.assertEqual(record('appoint', '2099-01-01').status_code, 400)
+            self.assertEqual(record('appoint', '2024-01-01').status_code, 303)
+            self.assertEqual(record('appoint', '2024-01-01').status_code, 409)
+            self.assertEqual(record('appoint-treasurer', '2024-01-01', target=1).status_code, 409)
+            self.assertEqual(record('appoint-treasurer', '2024-02-01').status_code, 303)
+            self.assertEqual(record('appoint-treasurer', '2024-02-02').status_code, 409)
+            page = self.client.get(path)
+            self.assertIn('Keycloak Director', page.text)
+            self.assertIn('Director Street', page.text)
+            self.assertNotIn('Add to Directors or Treasurer', page.text)
+            self.assertNotIn('No current treasurer appointment', page.text)
+            self.assertIn('recorded more than 28 days', page.text)
+
+            archive = self.client.post(path + '/snapshots', data={'csrf_token': csrf})
+            self.assertEqual(archive.status_code, 303)
+            self.assertEqual(self.client.post(path + '/snapshots').status_code, 403)
+            self.assertEqual(record('cease-treasurer', '2024-03-01').status_code, 303)
+            self.assertIn('Remove from Treasurer in Keycloak', self.client.get(path).text)
+            self.assertEqual(record('appoint-treasurer', '2024-04-01').status_code, 303)
+            self.assertEqual(record('reappoint', '2024-05-01').status_code, 303)
+            self.assertIn('No current treasurer appointment', self.client.get(path).text)
+
+            office_holder = self.hub.app.test_client()
+            with office_holder.session_transaction() as session:
+                session.update(username='office-member', oidc_issuer=ISSUER, oidc_subject='office-subject',
+                               director_until=datetime.now(timezone.utc).timestamp() + 300)
+            self.assertEqual(office_holder.get('/hub/admin').status_code, 200)
+            self.assertEqual(record('cease', '2024-06-01').status_code, 303)
+            self.assertEqual(office_holder.get('/hub/admin').status_code, 403)
+            self.assertEqual(office_holder.get(path + '/register.csv').status_code, 403)
+            self.assertEqual(office_holder.get(archive.location).status_code, 403)
+            self.assertIn('Remove from Directors and Treasurer', self.client.get(path).text)
+
+        with patch('company_records.register_keycloak_details') as lookup, patch(
+            'company_records.group_register_members',
+        ) as group_lookup:
+            restored = self.client.get(archive.location)
+            self.assertIn('no-store', restored.headers['Cache-Control'])
+            row, = csv.DictReader(restored.text.splitlines())
+            self.assertEqual((row['status'], row['legal_name'], row['treasurer']),
+                             ('Current', 'Keycloak Director', 'Yes'))
+            lookup.assert_not_called()
+            group_lookup.assert_not_called()
+        with closing(self.hub.get_db()) as db:
+            appointments = db.execute("""
+                SELECT appointed_on, ceased_on, appointed_by, ceased_by, register_name
+                FROM director_appointments ORDER BY id
+            """).fetchall()
+            self.assertEqual([tuple(row) for row in appointments], [
+                ('2024-01-01', '2024-05-01', 'fixture', 'fixture', 'Keycloak Director'),
+                ('2024-05-01', '2024-06-01', 'fixture', 'fixture', 'Keycloak Director'),
+            ])
+            periods = db.execute("SELECT appointed_on, ceased_on, ceased_by FROM treasurer_appointments ORDER BY id")
+            self.assertEqual([tuple(row) for row in periods], [
+                ('2024-02-01', '2024-03-01', 'fixture'), ('2024-04-01', '2024-05-01', 'fixture'),
+            ])
+
+    def test_membership_cessation_ends_both_offices_without_reinstating(self):
+        from member import change_membership
+        from offices import record_office_change
+
+        with self.hub.write_transaction() as db:
+            member_id = db.execute("SELECT id FROM member WHERE username='fixture'").fetchone()[0]
+            record_office_change(db, member_id, 'appoint', '2024-01-01', 'other-director')
+            record_office_change(db, member_id, 'appoint-treasurer', '2024-02-01', 'other-director')
+            self.assertTrue(change_membership(db, 'fixture', False, 'Ended', 'other-director'))
+            cessation = db.execute("SELECT ceased_on, ceased_by FROM director_appointments").fetchone()
+            self.assertTrue(cessation['ceased_on'])
+            self.assertEqual(tuple(cessation),
+                             tuple(db.execute("SELECT ceased_on, ceased_by FROM treasurer_appointments").fetchone()))
+        self.sign_in(director=True)
+        self.assertEqual(self.client.get('/hub/admin').status_code, 403)
+        with self.hub.write_transaction() as db:
+            self.assertTrue(change_membership(db, 'fixture', True, 'Reinstated', 'other-director'))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM director_appointments").fetchone()[0], 1)
+        self.assertEqual(self.client.get('/hub/admin').status_code, 403)
+
+    def test_only_one_treasurer_and_inactive_member_cannot_be_appointed(self):
+        from werkzeug.exceptions import Conflict
+
+        from member import change_membership
+        from offices import record_office_change
+
+        with self.hub.write_transaction() as db:
+            other = db.execute("""
+                INSERT INTO member (username, realname, nickname, email, address, key, adm, remote)
+                VALUES ('other', 'Other', '', '', '', 0, 0, 0)
+            """).lastrowid
+            record_office_change(db, 1, 'appoint', '2024-01-01', 'director')
+            record_office_change(db, other, 'appoint', '2024-01-01', 'director')
+            record_office_change(db, 1, 'appoint-treasurer', '2024-02-01', 'director')
+            with self.assertRaises(Conflict):
+                record_office_change(db, other, 'appoint-treasurer', '2024-03-01', 'director')
+            self.assertTrue(change_membership(db, 'other', False, 'Ended', 'director'))
+            with self.assertRaises(Conflict):
+                record_office_change(db, other, 'appoint', '2024-03-01', 'director')
+
+    def test_office_migration_keeps_existing_member_snapshots(self):
+        from company_records import migrate_company_records
+
+        with self.hub.write_transaction() as db:
+            db.execute("DROP TABLE treasurer_appointments")
+            db.execute("DROP TABLE director_appointments")
+            db.execute("ALTER TABLE member_register_snapshots DROP COLUMN register_type")
+            db.execute("""
+                INSERT INTO member_register_snapshots (captured_at, captured_by, register_json)
+                VALUES (123, 'fixture', '[]')
+            """)
+            db.execute("INSERT INTO treasurer (user, begin, end) VALUES ('legacy', 10, 20)")
+        migrate_company_records()
+        migrate_company_records()
+        with closing(self.hub.get_db()) as db:
+            self.assertEqual(db.execute("SELECT register_type FROM member_register_snapshots").fetchone()[0], 'members')
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM director_appointments").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT user FROM treasurer").fetchone()[0], 'legacy')
 
     def test_mqtt_callbacks_and_wisdom_without_network(self):
         import paho.mqtt.client as mqtt

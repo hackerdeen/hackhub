@@ -33,26 +33,62 @@ def _service_session():
     except (requests.RequestException, ValueError, KeyError, TypeError):
         raise KeycloakSyncError('Keycloak service authentication was unavailable.') from None
 
-    return f'{base}/admin/realms/{realm}/users', {'Authorization': f'Bearer {access_token}'}
+    return f'{base}/admin/realms/{realm}', {'Authorization': f'Bearer {access_token}'}
 
 
 def _user_api(subject, service_session=None):
     if not subject or subject in ('.', '..'):
         raise KeycloakSyncError('Linked Keycloak identity is missing.')
-    users_url, headers = service_session or _service_session()
-    root = f'{users_url}/{quote(subject, safe="")}'
+    realm_url, headers = service_session or _service_session()
+    root = f'{realm_url}/users/{quote(subject, safe="")}'
 
     def request(method, suffix, operation, **kwargs):
-        try:
-            response = method(root + suffix, headers=headers, timeout=5, allow_redirects=False, **kwargs)
-            expected = 200 if method is requests.get else 204
-            if response.status_code != expected:
-                raise KeycloakSyncError(f'{operation} failed (HTTP {response.status_code}).')
-            return response.json() if expected == 200 else None
-        except (requests.RequestException, ValueError):
-            raise KeycloakSyncError(f'{operation} was unavailable.') from None
+        return _admin_request(method, root + suffix, headers, operation, **kwargs)
 
     return request
+
+
+def _admin_request(method, url, headers, operation, **kwargs):
+    try:
+        response = method(url, headers=headers, timeout=5, allow_redirects=False, **kwargs)
+        expected = 200 if method is requests.get else 204
+        if response.status_code != expected:
+            raise KeycloakSyncError(f'{operation} failed (HTTP {response.status_code}).')
+        return response.json() if expected == 200 else None
+    except (requests.RequestException, ValueError):
+        raise KeycloakSyncError(f'{operation} was unavailable.') from None
+
+
+def group_register_members(group_ids):
+    """Return visible members per group, with None for an unreadable group."""
+    if not any(group_ids):
+        return dict.fromkeys(group_ids)
+    try:
+        realm_url, headers = _service_session()
+    except KeycloakSyncError:
+        return dict.fromkeys(group_ids)
+
+    def read(group_id):
+        if not group_id or group_id in ('.', '..'):
+            return None
+        url = f'{realm_url}/groups/{quote(group_id, safe="")}/members'
+        members = {}
+        for offset in range(0, 1000, 100):
+            try:
+                page = _admin_request(requests.get, url, headers, 'Reading office group membership',
+                                      params={'first': offset, 'max': 100, 'briefRepresentation': 'true'})
+            except KeycloakSyncError:
+                return None
+            if not isinstance(page, list) or not all(
+                isinstance(user, dict) and isinstance(user.get('id'), str) for user in page
+            ):
+                return None
+            members.update((user['id'], user.get('username') or '') for user in page)
+            if len(page) < 100:
+                return members
+        return None
+
+    return {group_id: read(group_id) for group_id in group_ids}
 
 
 def _user_data(subject, suffix=''):

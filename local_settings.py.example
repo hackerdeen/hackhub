@@ -11,5 +11,6 @@ KEYCLOAK_OIDC_CLIENT_UUID = "" # Internal ID of hackhub-dev, used for effective 
 KEYCLOAK_MEMBERS_GROUP_UUID = ""
 KEYCLOAK_REMOTE_GROUP_UUID = ""
 KEYCLOAK_DIRECTORS_GROUP_UUID = ""
+KEYCLOAK_TREASURER_GROUP_UUID = "" # Treasurer subgroup of Directors
 MONTHLY_SUBSCRIPTION_RATES = {"standard": "20.00", "remote": "2.50"} # GBP per month
 MEMBERSHIP_ARTICLES_URL = "https://57north.org.uk/about" # Published Articles of Association
