@@ -1,0 +1,18 @@
+Subject: Your 57North Hacklab membership application
+
+Hi {{ first_name }},
+
+Thank you for your interest in joining 57North Hacklab.
+
+The directors have considered your membership application and, unfortunately, have decided not to accept it on this occasion.
+{% if director_message %}
+
+{{ director_message }}
+{% endif %}
+
+If you have any questions about your application, please feel free to reply to this email.
+
+Thank you for taking the time to apply.
+
+Cheers,
+The 57North Hacklab Directors

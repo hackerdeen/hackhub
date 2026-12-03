@@ -105,7 +105,7 @@ class Python3CompatibilityTest(unittest.TestCase):
                                      'balance', 'dismembered', 'door_codes', 'email_events',
                                      'email_prefs', 'application', 'url_codes', 'membership_sync',
                                      'member_register_details', 'member_register_snapshots',
-                                     'director_appointments', 'treasurer_appointments'})
+                                     'director_appointments', 'treasurer_appointments', 'application_email_outbox'})
         with self.assertRaises(FileExistsError):
             self.hub.init_db()
 
@@ -403,6 +403,172 @@ class Python3CompatibilityTest(unittest.TestCase):
                              ('current-name', 'new@example.invalid', ISSUER, 'applicant-subject'))
             self.assertEqual((row['membership_type'], row['adult_confirmed'], row['distance_confirmed'],
                               row['articles_agreed']), ('remote', 1, 1, 1))
+            job, = db.execute("SELECT application_id, kind, status FROM application_email_outbox").fetchall()
+            self.assertEqual(tuple(job), (row['id'], 'received', 'pending'))
+
+    def test_received_email_uses_configured_link_and_verified_starttls(self):
+        import application_email as mail
+
+        with self.hub.write_transaction() as db:
+            db.execute("""INSERT INTO application (username, realname, nickname, email, address, membership_type, received)
+                          VALUES ('new', 'New Applicant', '', 'private@example.invalid', 'Private Street', 'remote', 1)""")
+            mail.queue_email(db, 1, 'received')
+            mail.queue_email(db, 1, 'received')
+        with patch.multiple(mail.settings, APPLICATION_EMAIL_ENABLED=True, SMTP_HOST='smtp.example.invalid',
+                            SMTP_USERNAME='fixture', SMTP_PASSWORD='test-secret',
+                            APPLICATION_EMAIL_DIRECTORS='directors@example.invalid',
+                            HACKHUB_PUBLIC_URL='https://public.example.invalid'), patch.object(mail.smtplib, 'SMTP') as smtp:
+            smtp.return_value.send_message.return_value = {}
+            mail.process_outbox()
+            mail.process_outbox()
+            smtp.assert_called_once_with('smtp.example.invalid', 587, timeout=15)
+            smtp.return_value.login.assert_called_once_with('fixture', 'test-secret')
+            tls_context = smtp.return_value.starttls.call_args.kwargs['context']
+            self.assertTrue(tls_context.check_hostname)
+            self.assertEqual([call[0] for call in smtp.return_value.method_calls],
+                             ['starttls', 'login', 'send_message', 'close'])
+            message = smtp.return_value.send_message.call_args.args[0]
+            self.assertEqual(str(message['To']), 'directors@example.invalid')
+            self.assertEqual(str(message['Subject']), 'New membership application – New Applicant')
+            body = message.get_content()
+            self.assertIn('https://public.example.invalid/hub/admin/applications', body)
+            self.assertIn('Membership type: Remote', body)
+            self.assertNotIn('private@example.invalid', body)
+            self.assertNotIn('Private Street', body)
+
+    def test_acceptance_outbox_waits_for_keycloak_and_retries(self):
+        import application_email as mail
+        from keycloak import KeycloakSyncError
+        from membership_sync import run_membership_sync
+
+        profile = {'username': 'new', 'legal_name': 'New Applicant',
+                   'email': 'current@example.invalid', 'postal_address': 'Current Address'}
+        with self.hub.write_transaction() as db:
+            db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer,
+                          oidc_subject, membership_type, adult_confirmed, distance_confirmed, articles_agreed)
+                          VALUES ('new', 'New Applicant', '', 'old@example.invalid', 'Old Address', ?,
+                                  'new-subject', 'remote', 1, 1, 1)""", (ISSUER,))
+        self.sign_in(director=True)
+        path = '/hub/admin/applications'
+        with patch('admin.user_profile', return_value=profile):
+            csrf = self.admin_form_token(self.client, path)
+            with patch('membership_sync.sync_membership_groups', side_effect=KeycloakSyncError('Temporary failure.')):
+                self.assertEqual(self.client.post(path, data={'id': 1, 'csrf_token': csrf, 'action': 'accept'}).status_code, 303)
+        with patch('admin.user_profile', return_value=profile):
+            self.assertIn('pending Keycloak membership synchronisation', self.client.get(path).text)
+        with patch.multiple(mail.settings, APPLICATION_EMAIL_ENABLED=True, HACKHUB_PUBLIC_URL='https://public.example.invalid'),                 patch.object(mail, 'user_profile', side_effect=[None, profile, profile]) as lookup,                 patch.object(mail, 'send_email', side_effect=[OSError('secret error'), None]) as send:
+            mail.process_outbox(now=100)
+            lookup.assert_not_called()
+            with patch('membership_sync.sync_membership_groups'):
+                self.assertIsNone(run_membership_sync('new'))
+            with mail.delivery_lock():
+                mail.process_outbox(now=100)
+            lookup.assert_not_called()
+            mail.process_outbox(now=100)
+            mail.process_outbox(now=159)
+            send.assert_not_called()
+            mail.process_outbox(now=160)
+            with patch('admin.user_profile', return_value=profile):
+                page = self.client.get(path).text
+            self.assertIn('SMTP submission failed', page)
+            self.assertNotIn('secret error', page)
+            retry = {'id': 1, 'kind': 'accepted', 'action': 'retry_email'}
+            self.assertEqual(self.client.post(path, data=retry).status_code, 403)
+            self.assertEqual(self.client.post(path, data=dict(retry, csrf_token=csrf)).status_code, 303)
+            mail.process_outbox(now=161)
+            recipient, _, body, _ = send.call_args.args
+            self.assertEqual(recipient, profile['email'])
+            self.assertIn('Hi New,', body)
+            self.assertIn('Monthly subscription: £2.50', body)
+            with closing(self.hub.get_db()) as db:
+                decision = db.execute('SELECT decided_at, notified_at, notified_by FROM application WHERE id=1').fetchone()
+                job = db.execute('SELECT status, attempts, smtp_accepted_at FROM application_email_outbox').fetchone()
+            self.assertIn(mail.display_date(decision['decided_at']), body)
+            self.assertEqual(tuple(decision)[1:], (161, 'SMTP'))
+            self.assertEqual(tuple(job), ('accepted', 3, 161))
+
+    def test_rejection_email_preview_delivery_and_retention(self):
+        import application_email as mail
+
+        profile = {'legal_name': 'Current Name', 'email': 'current@example.invalid'}
+        with self.hub.write_transaction() as db:
+            for subject in ('new-subject', 'other-subject'):
+                db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer,
+                              oidc_subject) VALUES (?, 'Old Name', '', '', '', ?, ?)""", (subject, ISSUER, subject))
+        self.sign_in(director=True)
+        path = '/hub/admin/applications'
+        csrf = self.admin_form_token(self.client, path)
+        form = {'id': 1, 'csrf_token': csrf, 'director_message': 'Please do visit.',
+                'decision_note': 'Internal context'}
+        with patch.object(mail, 'user_profile', return_value=profile):
+            preview = self.client.post(path, data=dict(form, action='preview_rejection'))
+            self.assertIn('Hi Current,', preview.text)
+            self.assertIn('Please do visit.', preview.text)
+            self.assertNotIn('Internal context', re.search(r'<pre.*?</pre>', preview.text, re.S)[0])
+            with closing(self.hub.get_db()) as db:
+                self.assertIsNone(db.execute('SELECT decided_at FROM application WHERE id=1').fetchone()[0])
+            self.assertEqual(self.client.post(path, data=dict(form, action='reject')).status_code, 303)
+            self.assertEqual(self.client.post(path, data=dict(form, action='reject', id=2)).status_code, 303)
+            with patch.object(mail, 'send_email') as send:
+                mail.process_outbox()
+                send.assert_not_called()
+                with self.hub.write_transaction() as db:
+                    db.execute('UPDATE application_email_outbox SET queued_at=0 WHERE application_id=2')
+                with patch.object(mail.settings, 'APPLICATION_EMAIL_ENABLED', True):
+                    mail.process_outbox()
+                send.assert_called_once()
+                self.assertIn('Please do visit.', send.call_args.args[2])
+                self.assertNotIn('Internal context', send.call_args.args[2])
+        with closing(self.hub.get_db()) as db:
+            jobs = db.execute('SELECT status, director_message FROM application_email_outbox ORDER BY application_id')
+            self.assertEqual([tuple(job) for job in jobs], [('accepted', None), ('expired', None)])
+            self.assertEqual(db.execute('SELECT decision_note FROM application WHERE id=1').fetchone()[0],
+                             'Internal context')
+        _, _, plain = mail.prepare_email({'oidc_issuer': ISSUER, 'oidc_subject': 'new-subject',
+                                         'username': 'new', 'membership_type': 'remote'},
+                                        'rejected', profile=profile)
+        self.assertNotIn('None', plain)
+        self.assertNotIn('Please do visit.', plain)
+        with self.assertRaises(mail.NotificationError):
+            mail.render_email('missing')
+
+    def test_outbox_retry_budget_and_implicit_tls(self):
+        import application_email as mail
+
+        with self.hub.write_transaction() as db:
+            db.execute("""INSERT INTO application (username, realname, nickname, email, address, received)
+                          VALUES ('new', 'New Applicant', '', '', '', 1)""")
+            mail.queue_email(db, 1, 'received')
+        with patch.multiple(mail.settings, APPLICATION_EMAIL_ENABLED=True, SMTP_HOST='smtp.example.invalid',
+                            SMTP_PORT=465, SMTP_TLS_MODE='implicit',
+                            APPLICATION_EMAIL_DIRECTORS='directors@example.invalid',
+                            HACKHUB_PUBLIC_URL='https://public.example.invalid'), patch.object(mail.smtplib, 'SMTP_SSL') as smtp:
+            smtp.side_effect = OSError('private response')
+            for attempt in range(mail.MAX_ATTEMPTS + 2):
+                mail.process_outbox(now=1000 * (1 + attempt))
+            self.assertEqual(smtp.call_count, mail.MAX_ATTEMPTS)
+            self.assertEqual(smtp.call_args.args, ('smtp.example.invalid', 465))
+            self.assertTrue(smtp.call_args.kwargs['context'].check_hostname)
+        with closing(self.hub.get_db()) as db:
+            job = db.execute("SELECT status, attempts, smtp_accepted_at, error FROM application_email_outbox").fetchone()
+            self.assertEqual(tuple(job), ('failed', mail.MAX_ATTEMPTS, None, 'SMTP submission failed.'))
+
+    def test_outbox_migration_never_queues_historical_applications(self):
+        import application_email as mail
+
+        with self.hub.write_transaction() as db:
+            db.execute('DROP TABLE application_email_outbox')
+            db.execute('ALTER TABLE application DROP COLUMN decision_note')
+            db.execute("""INSERT INTO application (accepted, username, realname, nickname, email, address, decided_at)
+                          VALUES (1, 'legacy', 'Legacy Name', '', 'old@example.invalid', '', 1)""")
+        mail.migrate_application_email()
+        mail.migrate_application_email()
+        with patch.object(mail.settings, 'APPLICATION_EMAIL_ENABLED', True), patch.object(mail, 'send_email') as send:
+            mail.process_outbox()
+            send.assert_not_called()
+        with closing(self.hub.get_db()) as db:
+            self.assertEqual(db.execute('SELECT username FROM application').fetchone()[0], 'legacy')
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM application_email_outbox').fetchone()[0], 0)
 
     def test_oidc_linked_identity_survives_keycloak_rename(self):
         with ExitStack() as stack:

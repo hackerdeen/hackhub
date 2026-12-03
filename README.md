@@ -259,6 +259,76 @@ access method and outcome. A controller acknowledgement leaves physical opening
 unconfirmed. Unknown or revoked links cannot be attributed to a member. No
 database migration is required.
 
+## Application email
+
+HackHub queues three messages: new applications to the directors' mailbox, and
+acceptance or rejection to the applicant's current Keycloak email address.
+Acceptance waits for successful Keycloak membership synchronisation. Directors
+can preview rejections, see outbox status, retry failures and record a manual
+notification under **Admin → Applications**. Recording a manual decision
+notification cancels the corresponding queued email.
+
+Back up SQLite and run this from the deployment checkout before restarting
+Apache. This migration queues no historical email.
+
+```sh
+sudo -u hackhub .venv/bin/python -B application_email.py --migrate
+```
+
+Copy the email settings from `local_settings.py.example` into the local
+configuration. Set the cPanel SMTP host, dedicated account credentials,
+directors' mailbox and public HTTPS HackHub base URL. Use verified STARTTLS
+(usually port 587) or implicit TLS (usually port 465), as configured by the
+provider. Enable delivery with `APPLICATION_EMAIL_ENABLED = True`. When
+disabled, the worker leaves email queued and performs retention cleanup.
+
+Test explicitly with a mailbox you control. This command sends a synthetic
+notice only to that address and leaves the outbox alone.
+
+```sh
+sudo -u hackhub .venv/bin/python -B application_email.py --test-recipient you@example.org
+```
+
+Install the example service and timer after checking the user and paths match
+Apache's deployment. Run the worker on the same host as the SQLite database.
+
+```sh
+sudo install -m 644 systemd/hackhub-application-email.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hackhub-application-email.timer
+```
+
+The worker attempts each notification up to five times with delays of one,
+two, four and eight minutes between attempts. A director can reset the retry
+budget. SMTP acceptance is recorded separately from confirmed delivery.
+If SMTP accepts a message and the worker stops before saving that result, a
+later attempt can send it again. Retries reuse the same Message-ID, but
+recipient systems may still deliver duplicates.
+
+Edit the plain-text Jinja templates in `templates/emails/`. Keep the first line
+as `Subject: …`.
+
+| Template | Variables |
+|---|---|
+| `application_received.txt` | `applicant_name`, `username`, `membership_type`, `application_date`, `application_review_url` |
+| `application_accepted.txt` | `first_name`, `membership_type`, `membership_start_date`, `subscription_rate`, `hackhub_url` |
+| `application_rejected.txt` | `first_name`, `director_message` (optional) |
+
+### Application email data inventory
+
+- `application` holds the existing application and decision records, internal
+  rejection notes, and the notification timestamp and actor. Internal notes
+  are part of the application record and are never passed to email templates.
+- `application_email_outbox` retains application ID, notification type,
+  timestamps, status, attempt counts and a generic failure reason. Email
+  addresses and rendered messages are held in memory during rendering and
+  delivery. Recipient addresses for decision emails are looked up in Keycloak.
+- Optional applicant-facing rejection text is cleared on SMTP acceptance or
+  manual confirmation, or after 30 days by the worker. An unsent notification
+  whose text expires requires manual follow-up. Keep the timer running for
+  cleanup even when email delivery is disabled. Existing backup and mailbox
+  retention also apply to copies held there.
+
 ## Apache
 
 `/etc/apache2/sites-available/hackhub.conf` (HTTPS terminated by an upstream proxy):

@@ -2,6 +2,7 @@
 {% block title %}Membership Applications{% endblock %}
 {% block content %}
 <h2>Membership applications</h2>
+{% if not email_enabled %}<p>Automatic email delivery is disabled.</p>{% endif %}
 {% for message in get_flashed_messages(category_filter=['membership_sync']) %}
 <p role="status">{{ message }} <a href="/hub/admin/members">Review membership synchronisation</a>.</p>
 {% endfor %}
@@ -41,14 +42,19 @@
         {% else %}
         <p>Acceptance requires a complete Keycloak profile and the required confirmations.</p>
         {% endif %}
-        <button type="submit" name="action" value="reject">Reject application</button>
+        <p><label>Optional message to applicant <textarea name="director_message" maxlength="4000"></textarea></label></p>
+        <p><label>Internal rejection note <textarea name="decision_note" maxlength="4000"></textarea></label></p>
+        <button type="submit" name="action" value="preview_rejection">Preview rejection</button>
     </form>
     {% else %}
     <p>{{ 'Accepted' if application.accepted else 'Rejected' }} on {{ application.decided_at|ts2readable }} by {{ application.decided_by }}.</p>
-    {% if application.notified_at %}
+    {% if application.decision_note %}<p>Internal decision note: {{ application.decision_note }}</p>{% endif %}
+    {% if application.notified_by == 'SMTP' %}
+    <p>SMTP accepted the applicant email on {{ application.notified_at|ts2readable }}. Recipient delivery is unconfirmed.</p>
+    {% elif application.notified_at %}
     <p>Applicant notified on {{ application.notified_at|ts2readable }} by {{ application.notified_by }}.</p>
     {% else %}
-    <p>Notify the applicant of the decision, then record the notification here.</p>
+    <p>If you notify the applicant separately, record it here to cancel the queued decision email.</p>
     <form method="post">
         <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
         <input type="hidden" name="id" value="{{ application.id }}">
@@ -56,6 +62,32 @@
     </form>
     {% endif %}
     {% endif %}
+    {% for job in outbox.get(application.id, []) %}
+    <p>{{ {'received': 'Director notification', 'accepted': 'Acceptance email', 'rejected': 'Rejection email'}[job.kind] }}:
+    {% if job.status == 'accepted' %}
+    accepted by SMTP on {{ job.smtp_accepted_at|ts2readable }}. Recipient delivery is unconfirmed.
+    {% elif job.status == 'manual' %}
+    recorded manually.
+    {% elif job.status == 'expired' %}
+    expired. {{ job.error }}
+    {% elif job.status == 'failed' %}
+    failed after {{ job.attempts }} attempt(s). {{ job.error }}
+    {% if job.retry_attempts < max_attempts %}Automatic retry is scheduled.{% endif %}
+    {% elif not job.ready %}
+    pending Keycloak membership synchronisation.
+    {% else %}
+    pending.
+    {% endif %}
+    </p>
+    {% if job.status == 'failed' %}
+    <form method="post">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <input type="hidden" name="id" value="{{ application.id }}">
+        <input type="hidden" name="kind" value="{{ job.kind }}">
+        <button type="submit" name="action" value="retry_email">Retry email</button>
+    </form>
+    {% endif %}
+    {% endfor %}
 </section>
 {% else %}
 <p>There are no applications to review.</p>

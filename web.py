@@ -1,6 +1,7 @@
 from flask import request, jsonify, redirect, abort, render_template, session, make_response
 from hackhub import app, spaceapi, get_db, write_transaction, DOOR_CODE
 from member import Member, is_active_member
+from application_email import queue_email
 from keycloak import complete_application_profile, membership_classification, user_profile
 from status import Status, new_status
 from event import new_event, recent_events
@@ -269,13 +270,16 @@ def hub_apply_for_membership():
             UPDATE application SET ignored=1
             WHERE oidc_issuer=? AND oidc_subject=? AND accepted=0 AND ignored=0 AND membership_type IS NULL
         """, identity)
-        db.execute("""
+        inserted = db.execute("""
             INSERT INTO application (username, realname, nickname, email, address, received,
                 oidc_issuer, oidc_subject, membership_type, adult_confirmed, distance_confirmed, articles_agreed)
             VALUES (?, ?, '', ?, ?, unixepoch(), ?, ?, ?, ?, ?, ?)
             ON CONFLICT (oidc_issuer, oidc_subject) WHERE accepted=0 AND ignored=0 DO NOTHING
+            RETURNING id
         """, (username, profile['legal_name'].strip(), profile['email'].strip(), profile['postal_address'].strip(),
-              *identity, membership_type, adult, distance, agreed))
+              *identity, membership_type, adult, distance, agreed)).fetchone()
+        if inserted:
+            queue_email(db, inserted[0], 'received')
     return redirect('/hub/apply-for-membership', code=303)
 
 

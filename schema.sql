@@ -182,7 +182,8 @@ CREATE TABLE application (
     decided_at integer,
     decided_by text,
     notified_at integer,
-    notified_by text
+    notified_by text,
+    decision_note text
 );
 CREATE UNIQUE INDEX application_oidc_identity ON application (oidc_issuer, oidc_subject)
     WHERE accepted=0 AND ignored=0;
@@ -193,3 +194,17 @@ CREATE TABLE url_codes (
        code text not null,
        username text not null
        );
+CREATE TABLE IF NOT EXISTS application_email_outbox (
+    application_id INTEGER NOT NULL REFERENCES application(id),
+    kind TEXT NOT NULL CHECK (kind IN ('received', 'accepted', 'rejected')),
+    queued_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'failed', 'accepted', 'manual', 'expired')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at INTEGER,
+    smtp_accepted_at INTEGER,
+    error TEXT,
+    director_message TEXT,
+    PRIMARY KEY (application_id, kind)
+);

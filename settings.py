@@ -13,6 +13,19 @@ KEYCLOAK_TREASURER_GROUP_UUID = ""
 MONTHLY_SUBSCRIPTION_RATES = {"standard": "20.00", "remote": "2.50"}
 MEMBERSHIP_ARTICLES_URL = "https://57north.org.uk/about"
 
+# Application notifications are queued even when delivery is disabled.
+APPLICATION_EMAIL_ENABLED = False
+APPLICATION_EMAIL_DIRECTORS = ""
+HACKHUB_PUBLIC_URL = ""
+SMTP_HOST = ""
+SMTP_PORT = 587
+SMTP_USERNAME = ""
+SMTP_PASSWORD = ""
+SMTP_TLS_MODE = "starttls"
+SMTP_FROM_ADDRESS = "hackhub@57north.org.uk"
+SMTP_FROM_NAME = "57North Hacklab"
+SMTP_REPLY_TO = "contact@57north.org.uk"
+
 # Deployment settings can override these defaults.
 from local_settings import *
 

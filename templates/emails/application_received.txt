@@ -1,0 +1,19 @@
+Subject: New membership application – {{ applicant_name }}
+
+Hello,
+
+A new application for membership of 57North Hacklab has been received.
+
+Applicant: {{ applicant_name }}
+Username: {{ username }}
+Membership type: {{ membership_type }}
+Application date: {{ application_date }}
+
+The application is awaiting review by the directors.
+
+You can review the application and record a decision in HackHub:
+
+{{ application_review_url }}
+
+Thanks,
+HackHub

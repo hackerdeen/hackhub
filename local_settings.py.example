@@ -13,3 +13,16 @@ KEYCLOAK_DIRECTORS_GROUP_UUID = ""
 KEYCLOAK_TREASURER_GROUP_UUID = "" # Treasurer subgroup of Directors
 MONTHLY_SUBSCRIPTION_RATES = {"standard": "20.00", "remote": "2.50"} # GBP per month
 MEMBERSHIP_ARTICLES_URL = "https://57north.org.uk/about" # Published Articles of Association
+
+# Optional membership application notifications.
+APPLICATION_EMAIL_ENABLED = False
+APPLICATION_EMAIL_DIRECTORS = ""  # Single director mailbox or distribution address.
+HACKHUB_PUBLIC_URL = "https://hackhub.fenden.uk"
+SMTP_HOST = ""
+SMTP_PORT = 587
+SMTP_USERNAME = ""
+SMTP_PASSWORD = ""
+SMTP_TLS_MODE = "starttls"  # Or "implicit", typically on port 465.
+SMTP_FROM_ADDRESS = "hackhub@57north.org.uk"
+SMTP_FROM_NAME = "57North Hacklab"
+SMTP_REPLY_TO = "contact@57north.org.uk"

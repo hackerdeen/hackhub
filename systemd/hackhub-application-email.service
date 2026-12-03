@@ -1,0 +1,12 @@
+[Unit]
+Description=Deliver HackHub membership application email
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=hackhub
+Group=hackhub
+UMask=0077
+WorkingDirectory=/opt/hackhub/development
+ExecStart=/opt/hackhub/development/.venv/bin/python -B /opt/hackhub/development/application_email.py

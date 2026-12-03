@@ -1,0 +1,22 @@
+Subject: Welcome to 57North Hacklab!
+
+Hi {{ first_name }},
+
+We're pleased to let you know that your application for membership of 57North Hacklab has been accepted. Welcome aboard!
+
+Your membership details are:
+
+Membership type: {{ membership_type }}
+Membership start date: {{ membership_start_date }}
+Monthly subscription: {{ subscription_rate }}
+
+You can now log in to HackHub to find your subscription payment instructions, manage your membership details and access member services.
+
+{{ hackhub_url }}
+
+If you have any questions, need help getting started or want to arrange a visit, just reply to this email.
+
+We look forward to seeing you in the space!
+
+Cheers,
+The 57North Hacklab Directors

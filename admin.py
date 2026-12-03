@@ -11,6 +11,8 @@ import datetime, time
 from decorators import admin_required, admin_csrf_token, has_member_session
 from find_gaps import find_gaps
 from event import door_events
+from application_email import (ACCEPTANCE_READY, MAX_ATTEMPTS, NotificationError,
+                               delivery_lock, prepare_email, queue_email)
 
 app.jinja_env.globals['admin_csrf_token'] = admin_csrf_token
 
@@ -147,19 +149,83 @@ def admin_applications():
                 WHERE (accepted=0 AND ignored=0) OR decided_at IS NOT NULL
                 ORDER BY received DESC, id DESC
             """).fetchall()
+            outbox = defaultdict(list)
+            for job in db.execute(f"""
+                SELECT o.*, (o.kind!='accepted' OR {ACCEPTANCE_READY}) AS ready
+                FROM application_email_outbox AS o JOIN application AS a ON a.id=o.application_id
+                ORDER BY queued_at, kind DESC
+            """):
+                outbox[job['application_id']].append(job)
         profiles = {}
         for row in applications:
             if (row['oidc_issuer'] == settings.OIDC_ISSUER and row['oidc_subject']
                     and row['notified_at'] is None):
                 profiles[row['id']] = user_profile(row['oidc_subject'])
         return render_template('admin_applications.html', applications=applications, profiles=profiles,
-                               complete_profile=complete_application_profile)
+                               complete_profile=complete_application_profile, outbox=outbox,
+                               email_enabled=settings.APPLICATION_EMAIL_ENABLED, max_attempts=MAX_ATTEMPTS)
 
     action = request.form.get('action')
     application_id = request.form.get('id', type=int)
-    if action not in ('accept', 'reject', 'notify') or application_id is None:
+    if action not in ('accept', 'reject', 'preview_rejection', 'notify', 'retry_email') or application_id is None:
         abort(400)
     actor = session['username']
+    if action == 'notify':
+        try:
+            with delivery_lock(), write_transaction() as db:
+                changed = db.execute("""
+                    UPDATE application SET notified_at=unixepoch(), notified_by=?
+                    WHERE id=? AND decided_at IS NOT NULL AND notified_at IS NULL
+                """, (actor, application_id)).rowcount
+                if not changed:
+                    abort(409, 'This application has no decision awaiting notification.')
+                db.execute("""
+                    UPDATE application_email_outbox
+                    SET status='manual', director_message=NULL, error=NULL
+                    WHERE application_id=? AND kind IN ('accepted', 'rejected') AND smtp_accepted_at IS NULL
+                """, (application_id,))
+        except OSError:
+            abort(409, 'Email processing is busy. Try again shortly.')
+        return redirect('/hub/admin/applications', code=303)
+
+    if action == 'retry_email':
+        try:
+            with delivery_lock(), write_transaction() as db:
+                changed = db.execute("""
+                    UPDATE application_email_outbox SET status='pending', next_attempt_at=0, retry_attempts=0
+                    WHERE application_id=? AND kind=? AND status='failed'
+                """, (application_id, request.form.get('kind'))).rowcount
+                if not changed:
+                    abort(409, 'This notification cannot be retried.')
+        except OSError:
+            abort(409, 'Email processing is busy. Try again shortly.')
+        return redirect('/hub/admin/applications', code=303)
+
+    director_message = request.form.get('director_message', '').strip()
+    decision_note = request.form.get('decision_note', '').strip()
+    if len(director_message) > 4000 or len(decision_note) > 4000:
+        abort(400, 'Messages and notes are limited to 4000 characters.')
+    if action == 'preview_rejection':
+        with closing(get_db()) as db:
+            row = db.execute("SELECT * FROM application WHERE id=?", (application_id,)).fetchone()
+        if row is None:
+            abort(404)
+        if row['accepted'] or row['ignored']:
+            abort(409, 'This application is no longer pending.')
+        preview_error = None
+        try:
+            recipient, subject, body = prepare_email(row, 'rejected', director_message, preview=True)
+        except NotificationError as error:
+            preview_error = str(error)
+            recipient = subject = body = None
+        response = make_response(render_template(
+            'application_rejection_preview.html', application_id=application_id,
+            recipient=recipient, subject=subject, body=body, preview_error=preview_error,
+            director_message=director_message, decision_note=decision_note,
+        ))
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
     profile = None
     if action == 'accept':
         with closing(get_db()) as db:
@@ -181,20 +247,14 @@ def admin_applications():
         row = db.execute("SELECT * FROM application WHERE id=?", (application_id,)).fetchone()
         if row is None:
             abort(404)
-        if action == 'notify':
-            changed = db.execute("""
-                UPDATE application SET notified_at=unixepoch(), notified_by=?
-                WHERE id=? AND decided_at IS NOT NULL AND notified_at IS NULL
-            """, (actor, application_id)).rowcount
-            if not changed:
-                abort(409, 'This application has no decision awaiting notification.')
-        elif row['accepted'] or row['ignored']:
+        if row['accepted'] or row['ignored']:
             abort(409, 'This application is no longer pending.')
         elif action == 'reject':
             db.execute("""
-                UPDATE application SET ignored=1, ignored_by=?, decided_at=unixepoch(), decided_by=?
+                UPDATE application SET ignored=1, ignored_by=?, decided_at=unixepoch(), decided_by=?, decision_note=?
                 WHERE id=?
-            """, (actor, actor, application_id))
+            """, (actor, actor, decision_note or None, application_id))
+            queue_email(db, application_id, 'rejected', director_message)
         else:
             username = profile['username'].strip()
             legal_name = profile['legal_name'].strip()
@@ -212,6 +272,7 @@ def admin_applications():
             """, (actor, application_id))
 
             queue_membership_sync(db, username)
+            queue_email(db, application_id, 'accepted')
 
     if action == 'accept':
         error = run_membership_sync(username)

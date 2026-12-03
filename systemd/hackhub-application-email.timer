@@ -1,0 +1,9 @@
+[Unit]
+Description=Process the HackHub application email outbox
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target
