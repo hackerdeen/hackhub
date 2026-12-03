@@ -5,7 +5,11 @@ import requests
 import settings
 
 
-def _user_data(subject, suffix=''):
+class KeycloakSyncError(Exception):
+    pass
+
+
+def _user_api(subject):
     client_id = getattr(settings, 'KEYCLOAK_SERVICE_CLIENT_ID', '')
     secret = getattr(settings, 'KEYCLOAK_SERVICE_CLIENT_SECRET', '')
     issuer = settings.OIDC_ISSUER
@@ -13,7 +17,7 @@ def _user_data(subject, suffix=''):
     if (not client_id or not secret or not separator or not realm or '/' in realm
             or urlsplit(issuer).scheme != 'https'
             or not subject or subject in ('.', '..')):
-        return None
+        raise KeycloakSyncError('Keycloak service configuration or linked identity is missing.')
     try:
         token = requests.post(
             issuer + '/protocol/openid-connect/token',
@@ -21,20 +25,105 @@ def _user_data(subject, suffix=''):
             timeout=5, allow_redirects=False,
         )
         if token.status_code != 200:
-            return None
+            raise KeycloakSyncError(f'Keycloak service authentication failed (HTTP {token.status_code}).')
         access_token = token.json()['access_token']
         if not isinstance(access_token, str) or not access_token:
-            return None
-        response = requests.get(
-            f'{base}/admin/realms/{realm}/users/{quote(subject, safe="")}{suffix}',
-            headers={'Authorization': f'Bearer {access_token}'},
-            timeout=5, allow_redirects=False,
-        )
-        if response.status_code != 200:
-            return None
-        return response.json()
+            raise ValueError
     except (requests.RequestException, ValueError, KeyError, TypeError):
+        raise KeycloakSyncError('Keycloak service authentication was unavailable.') from None
+
+    root = f'{base}/admin/realms/{realm}/users/{quote(subject, safe="")}'
+    headers = {'Authorization': f'Bearer {access_token}'}
+
+    def request(method, suffix, operation, **kwargs):
+        try:
+            response = method(root + suffix, headers=headers, timeout=5, allow_redirects=False, **kwargs)
+            expected = 200 if method is requests.get else 204
+            if response.status_code != expected:
+                raise KeycloakSyncError(f'{operation} failed (HTTP {response.status_code}).')
+            return response.json() if expected == 200 else None
+        except (requests.RequestException, ValueError):
+            raise KeycloakSyncError(f'{operation} was unavailable.') from None
+
+    return request
+
+
+def _user_data(subject, suffix=''):
+    try:
+        return _user_api(subject)(requests.get, suffix, 'Keycloak user lookup')
+    except KeycloakSyncError:
         return None
+
+
+def sync_membership_groups(subject, active, remote, revoke_director):
+    from uuid import UUID
+
+    try:
+        members, remotes, directors = (
+            str(UUID(group)) for group in (settings.KEYCLOAK_MEMBERS_GROUP_UUID,
+                                          settings.KEYCLOAK_REMOTE_GROUP_UUID,
+                                          settings.KEYCLOAK_DIRECTORS_GROUP_UUID)
+        )
+        client = str(UUID(settings.KEYCLOAK_OIDC_CLIENT_UUID))
+    except (ValueError, AttributeError, TypeError):
+        raise KeycloakSyncError('Configure the three membership group UUIDs and the OIDC client UUID.') from None
+    if len({members, remotes, directors}) != 3:
+        raise KeycloakSyncError('Membership group UUIDs must be distinct.')
+
+    request = _user_api(subject)
+    errors = []
+    desired = (remotes if remote else members) if active else None
+
+    # Try every removal even when an earlier call fails.
+    for group, name in ((directors, 'Directors'), (remotes, 'Remote Members'), (members, 'Members')):
+        if group == desired or (group == directors and not revoke_director):
+            continue
+        try:
+            request(requests.delete, f'/groups/{group}', f'Removing {name}')
+        except KeycloakSyncError as error:
+            errors.append(str(error))
+
+    role_path = f'/role-mappings/clients/{client}'
+    if revoke_director:
+        try:
+            direct = request(requests.get, role_path, 'Reading direct client roles')
+            if not _valid_roles(direct, client):
+                raise KeycloakSyncError('Keycloak returned invalid direct client roles.')
+            director_roles = [role for role in direct if role['name'] == 'director']
+            if director_roles:
+                request(requests.delete, role_path, 'Removing the direct director role', json=director_roles)
+        except KeycloakSyncError as error:
+            errors.append(str(error))
+
+    if desired:
+        try:
+            request(requests.put, f'/groups/{desired}', 'Assigning the membership group')
+        except KeycloakSyncError as error:
+            errors.append(str(error))
+
+    try:
+        effective = request(requests.get, role_path + '/composite', 'Verifying effective client roles')
+        if not _valid_roles(effective, client):
+            raise KeycloakSyncError('Keycloak returned invalid effective client roles.')
+        names = {role['name'] for role in effective}
+        if revoke_director and 'director' in names:
+            errors.append('The director role is still effective. Check other Keycloak role assignments.')
+        required = {'member', 'remote'} if active and remote else {'member'} if active else set()
+        if names.intersection({'member', 'remote'}) != required:
+            errors.append('Effective member or remote roles differ from the HackHub decision.')
+    except KeycloakSyncError as error:
+        errors.append(str(error))
+
+    if errors:
+        raise KeycloakSyncError(' '.join(errors))
+
+
+def _valid_roles(roles, client_uuid):
+    return isinstance(roles, list) and all(
+        isinstance(role, dict) and isinstance(role.get('name'), str)
+        and role.get('clientRole') is True and role.get('containerId') == client_uuid
+        for role in roles
+    )
 
 
 def membership_classification(roles):
@@ -50,11 +139,7 @@ def user_classification(subject):
     if not client_uuid or client_uuid in ('.', '..'):
         return None
     roles = _user_data(subject, f'/role-mappings/clients/{quote(client_uuid, safe="")}/composite')
-    if not isinstance(roles, list) or not all(
-        isinstance(role, dict) and isinstance(role.get('name'), str)
-        and role.get('clientRole') is True and role.get('containerId') == client_uuid
-        for role in roles
-    ):
+    if not _valid_roles(roles, client_uuid):
         return None
     return membership_classification({role['name'] for role in roles})
 

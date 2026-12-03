@@ -26,7 +26,7 @@ Run as `hackhub`; keep the checkout read-only to the service account. `/opt/hack
 ```sh
 sudo apt update
 sudo apt install git apache2 libapache2-mod-wsgi-py3 ca-certificates \
-    python3-venv python3-flask python3-ldap python3-paho-mqtt \
+    python3-venv python3-flask python3-paho-mqtt \
     python3-matplotlib python3-requests \
     sqlite3 wbritish-small
 
@@ -88,7 +88,7 @@ and submit the new confirmations.
 
 Set `KEYCLOAK_SERVICE_CLIENT_ID` to `hackhub-service` and set its separate
 `KEYCLOAK_SERVICE_CLIENT_SECRET` in `local_settings.py`. Enable service accounts
-with read-only user access. HackHub uses the client credentials grant to read
+with user profile read access and the scoped permissions below. HackHub uses the client credentials grant to read
 legal name, email, postal address and payment reference. Members edit their
 personal details in the Keycloak Account Console. Standing order instructions
 use the Keycloak payment reference.
@@ -126,7 +126,6 @@ sessions acquire director access on their next sign-in.
 | Integration | Settings |
 |---|---|
 | MQTT (v5, TLS) | `MQTT_BROKER`, `MQTT_BROKER_PORT` (int), `MQTT_BROKER_USER`, `MQTT_BROKER_PW` |
-| LDAP (application approval only) | `LDAP_URI`, `LDAP_BIND_DN`, `LDAP_PASSWORD`, `LDAP_MEMBERS_GROUP_DN`, `LDAP_USERS_DN` |
 | Outside door code | `DOOR_CODE` |
 | Mailing list export | `EMAIL_LIST_PATH` |
 | Status API | `status_api_secrets` (dict of lowercase tokens to actor names) |
@@ -156,8 +155,7 @@ Never initialise a restored database.
 Applicants confirm eligibility and agreement to the Articles using their
 current Keycloak details. Directors review and decide applications under
 **Admin → Applications**, contact applicants directly, then select **Record
-notification sent**. Acceptance records the approved membership type locally
-and retains the LDAP approval step. Configure `MEMBERSHIP_ARTICLES_URL` if
+notification sent**. Acceptance records the approved membership type locally. Configure `MEMBERSHIP_ARTICLES_URL` if
 you have a direct link to the current Articles.
 
 Back up SQLite and run this migration before restarting Apache on an existing
@@ -167,6 +165,33 @@ after rejection.
 ```sh
 sudo -u hackhub .venv/bin/python -c 'from hackhub import migrate_membership_applications; migrate_membership_applications()'
 ```
+
+## Keycloak membership synchronisation
+
+Set the Members, Remote Members and Directors UUIDs in `local_settings.py`
+using the example. The Remote Members subgroup must inherit the Members
+`member` role and provide `remote`. Give `hackhub-service` permission to read
+effective roles, add or remove membership in the configured groups, and remove
+a direct `director` client role when present.
+
+Back up SQLite and run the cutover migration before restarting Apache:
+
+```sh
+sudo -u hackhub .venv/bin/python -c 'import hackhub; from membership_sync import migrate_membership_sync; migrate_membership_sync()'
+```
+
+The migration queues existing accepted applications with matching membership
+records, including approvals that stopped at the old directory step. It also
+queues revocation for former members. **Admin → Active and former members**
+shows unmatched approvals, pending changes and failures. Use **Retry Keycloak
+sync** to reconcile. The latest locally approved membership type is used when
+recorded, with the legacy remote flag used for older records.
+
+HackHub applies the legal decision and local door checks before syncing.
+Termination removes the configured memberships and director entitlements.
+Reinstatement restores the membership group. Director privileges require a
+separate assignment in Keycloak. If another group still grants the director
+role, resolve that assignment before retrying.
 
 ## Membership lifecycle
 
@@ -258,8 +283,7 @@ Verify with `PRAGMA integrity_check;`. Retain protected off-host copies of the d
 
 - Audit CSRF, state-changing GETs, session cookies and public APIs.
 - Invalidate old door credentials and rotate exposed secrets before public deployment. Redact OIDC callback query strings, status tokens and door codes from Apache/proxy logs.
-- LDAP approval commits SQLite before the directory update; direct LDAP integration is a candidate for removal.
 - Balance template/POST and `Member.add_bank_payment` are incomplete.
 - Some SQLite callers emit `ResourceWarning`.
 
-Previous Debian 13 deployment checks covered a restored SQLite database, Apache and MQTT. The offline suite uses synthetic OIDC responses. Live LDAP approval and SMS delivery remain unverified.
+Previous Debian 13 deployment checks covered a restored SQLite database, Apache and MQTT. The offline suite uses synthetic OIDC responses. Live SMS delivery remains unverified.

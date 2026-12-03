@@ -1,4 +1,3 @@
-LDAP_PASSWORD = "" # LDAP bind password
 SECRET_KEY = "" # Some random data
 EMAIL_LIST_PATH = "" # URL path to the email list
 OIDC_ISSUER = "https://sso.57north.org.uk/realms/57north"
@@ -7,7 +6,10 @@ OIDC_CLIENT_SECRET = "" # Keycloak client secret
 OIDC_CALLBACK_URL = "https://hackhub.fenden.uk/hub/login/callback"
 OIDC_LOGOUT_REDIRECT_URL = "https://hackhub.fenden.uk/"
 KEYCLOAK_SERVICE_CLIENT_ID = "hackhub-service"
-KEYCLOAK_SERVICE_CLIENT_SECRET = "" # Separate read-only Admin API client secret
+KEYCLOAK_SERVICE_CLIENT_SECRET = "" # Separate Admin API service client secret
 KEYCLOAK_OIDC_CLIENT_UUID = "" # Internal ID of hackhub-dev, used for effective client roles
+KEYCLOAK_MEMBERS_GROUP_UUID = ""
+KEYCLOAK_REMOTE_GROUP_UUID = ""
+KEYCLOAK_DIRECTORS_GROUP_UUID = ""
 MONTHLY_SUBSCRIPTION_RATES = {"standard": "20.00", "remote": "2.50"} # GBP per month
 MEMBERSHIP_ARTICLES_URL = "https://57north.org.uk/about" # Published Articles of Association

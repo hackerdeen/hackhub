@@ -50,11 +50,6 @@ class Python3CompatibilityTest(unittest.TestCase):
         config.OIDC_LOGOUT_REDIRECT_URL = LOGOUT_REDIRECT
         config.KEYCLOAK_SERVICE_CLIENT_ID = ''
         config.KEYCLOAK_SERVICE_CLIENT_SECRET = ''
-        config.LDAP_URI = 'ldaps://ldap.example.invalid'
-        config.LDAP_BIND_DN = 'uid=fixture,dc=example'
-        config.LDAP_PASSWORD = 'synthetic-bind-password'
-        config.LDAP_USERS_DN = 'ou=users,dc=example'
-        config.LDAP_MEMBERS_GROUP_DN = 'cn=members,dc=example'
         config.MQTT_BROKER = 'mqtt.example.invalid'
         config.MQTT_BROKER_PORT = 8883
         config.MQTT_BROKER_USER = 'fixture'
@@ -107,7 +102,7 @@ class Python3CompatibilityTest(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence'")}
             self.assertEqual(tables, {'member', 'payment', 'status', 'events', 'treasurer',
                                      'balance', 'dismembered', 'door_codes', 'email_events',
-                                     'email_prefs', 'application', 'url_codes'})
+                                     'email_prefs', 'application', 'url_codes', 'membership_sync'})
         with self.assertRaises(FileExistsError):
             self.hub.init_db()
 
@@ -300,7 +295,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
             expires = session['director_until']
             self.assertLessEqual(expires - datetime.now(timezone.utc).timestamp(), 300)
-            self.assertEqual(set(session), {'username', 'oidc_issuer', 'oidc_subject', 'director_until', 'admin_csrf'})
+            self.assertEqual(set(session), {'username', 'oidc_issuer', 'oidc_subject', 'director_until', 'director_issued_at', 'admin_csrf'})
 
         with patch('decorators.time', return_value=expires), ExitStack() as stack:
             self.assertNotIn(b'Admin section', visit('/hub/').data)
@@ -591,7 +586,7 @@ class Python3CompatibilityTest(unittest.TestCase):
                     self.assertNotIn('username', session)
                     self.assertNotIn('application_identity', session)
 
-    def test_ldap_approval(self):
+    def test_approval_synchronises_remote_membership(self):
         self.sign_in(director=True)
         with closing(self.hub.get_db()) as db:
             db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer,
@@ -601,33 +596,154 @@ class Python3CompatibilityTest(unittest.TestCase):
             db.commit()
         profile = {'username': 'élise, test', 'legal_name': 'Élise Test',
                    'email': 'app@example.invalid', 'postal_address': 'Current Address'}
-        ldap = ModuleType('ldap')
-        ldap.MOD_ADD = 0
-        connection = Mock()
-        ldap.initialize = Mock(return_value=connection)
-        dn = ModuleType('ldap.dn')
-        dn.escape_dn_chars = Mock(return_value=r'élise\, test')
         path = '/hub/admin/applications'
-        with patch.dict(sys.modules, {'ldap': ldap, 'ldap.dn': dn}), patch('admin.user_profile', return_value=profile):
+        with patch('membership_sync.sync_membership_groups') as sync, patch('admin.user_profile', return_value=profile):
             page = self.client.get(path)
             self.assertIn('Current Address', page.text)
             self.assertNotIn('Old Address', page.text)
             self.assertIn('Requested membership: Remote', page.text)
             csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)[1]
-            response = self.client.post(path, data={'id': 1, 'action': 'accept', 'csrf_token': csrf})
-            self.assertEqual(response.status_code, 303)
-        ldap.initialize.assert_called_once_with('ldaps://ldap.example.invalid')
-        connection.simple_bind_s.assert_called_once_with('uid=fixture,dc=example', 'synthetic-bind-password')
-        dn.escape_dn_chars.assert_called_once_with('élise, test')
-        connection.modify_s.assert_called_once_with(
-            'cn=members,dc=example', [(0, 'member', [r'uid=élise\, test,ou=users,dc=example'.encode()])])
-        connection.unbind_s.assert_called_once()
+            form = {'id': 1, 'action': 'accept', 'csrf_token': csrf}
+            response = self.client.post(path, data=form, follow_redirects=True)
+            self.assertIn('Application accepted and membership synchronised', response.text)
+            self.assertEqual(self.client.post(path, data=form).status_code, 409)
+            sync.assert_called_once_with('new-subject', True, True, False)
         with closing(self.hub.get_db()) as db:
             member = db.execute("SELECT remote, oidc_issuer, oidc_subject, address FROM member WHERE username='élise, test'").fetchone()
             self.assertEqual(tuple(member), (1, ISSUER, 'new-subject', 'Current Address'))
             decision = db.execute("SELECT accepted, decided_by, decided_at, address FROM application").fetchone()
             self.assertEqual((decision['accepted'], decision['decided_by'], decision['address']), (1, 'fixture', 'Old Address'))
             self.assertIsNotNone(decision['decided_at'])
+
+    def test_keycloak_group_operations_are_idempotent_and_scoped(self):
+        from keycloak import KeycloakSyncError, sync_membership_groups
+
+        members = '9302a1be-06a1-48a3-a050-81184588d11e'
+        remote = 'b5293d3c-8e5a-424d-8575-b275f8322ca5'
+        directors = '94d77203-ddb8-410c-9f8f-ae5eae09c33f'
+        client_uuid = '404d3839-2fe1-4c40-b305-05ca317123ff'
+        groups = {'unrelated', directors}
+        direct_roles = {'director', 'unrelated'}
+        blocked = set()
+        root = f'https://sso.example.invalid/admin/realms/test/users/{SUBJECT}'
+        roles_path = f'/role-mappings/clients/{client_uuid}'
+        headers = {'Authorization': 'Bearer synthetic-service-token'}
+
+        def role(name):
+            return {'id': 'role-' + name, 'name': name, 'clientRole': True, 'containerId': client_uuid}
+
+        def get(url, **kwargs):
+            self.assertEqual(kwargs, {'headers': headers, 'timeout': 5, 'allow_redirects': False})
+            self.assertIn(url, (root + roles_path, root + roles_path + '/composite'))
+            names = direct_roles.copy()
+            if url.endswith('/composite'):
+                if members in groups or remote in groups:
+                    names.add('member')
+                if remote in groups:
+                    names.add('remote')
+                if directors in groups:
+                    names.add('director')
+            return Mock(status_code=200, json=Mock(return_value=[role(name) for name in names]))
+
+        def put(url, **kwargs):
+            self.assertEqual(kwargs, {'headers': headers, 'timeout': 5, 'allow_redirects': False})
+            self.assertIn(url, (root + '/groups/' + members, root + '/groups/' + remote))
+            groups.add(url.rsplit('/', 1)[-1])
+            return Mock(status_code=204)
+
+        def delete(url, **kwargs):
+            self.assertEqual(kwargs.pop('headers'), headers)
+            self.assertEqual(kwargs.pop('timeout'), 5)
+            self.assertFalse(kwargs.pop('allow_redirects'))
+            if url == root + roles_path:
+                self.assertEqual(kwargs, {'json': [role('director')]})
+                direct_roles.discard('director')
+            else:
+                group = url.rsplit('/', 1)[-1]
+                self.assertIn(group, (members, remote, directors))
+                if group in blocked:
+                    return Mock(status_code=403)
+                groups.discard(group)
+            return Mock(status_code=204)
+
+        with patch.multiple('keycloak.settings', KEYCLOAK_OIDC_CLIENT_UUID=client_uuid,
+                            KEYCLOAK_MEMBERS_GROUP_UUID=members, KEYCLOAK_REMOTE_GROUP_UUID=remote,
+                            KEYCLOAK_DIRECTORS_GROUP_UUID=directors, KEYCLOAK_SERVICE_CLIENT_ID=SERVICE_CLIENT,
+                            KEYCLOAK_SERVICE_CLIENT_SECRET=SERVICE_SECRET), patch(
+            'keycloak.requests.post', return_value=Mock(status_code=200, json=Mock(
+                return_value={'access_token': 'synthetic-service-token'},
+            )),
+        ) as post, patch('keycloak.requests.get', side_effect=get), patch(
+            'keycloak.requests.put', side_effect=put,
+        ), patch('keycloak.requests.delete', side_effect=delete):
+            sync_membership_groups(SUBJECT, True, False, False)
+            self.assertEqual(groups, {'unrelated', members, directors})
+            for _ in range(2):
+                sync_membership_groups(SUBJECT, True, True, False)
+            self.assertEqual(groups, {'unrelated', remote, directors})
+            blocked.add(directors)
+            with self.assertRaisesRegex(KeycloakSyncError, 'Removing Directors failed.*director role is still effective'):
+                sync_membership_groups(SUBJECT, False, True, True)
+            self.assertEqual(groups, {'unrelated', directors})
+            self.assertEqual(direct_roles, {'unrelated'})
+            blocked.clear()
+            for _ in range(2):
+                sync_membership_groups(SUBJECT, False, True, True)
+            self.assertEqual(groups, {'unrelated'})
+            sync_membership_groups(SUBJECT, True, True, True)
+            self.assertEqual(groups, {'unrelated', remote})
+            self.assertEqual(direct_roles, {'unrelated'})
+            post.assert_called_with(PROTOCOL + '/token', data={'grant_type': 'client_credentials'},
+                                    auth=(SERVICE_CLIENT, SERVICE_SECRET), timeout=5, allow_redirects=False)
+
+    def test_sync_migration_queues_existing_approvals_and_flags_unmatched_records(self):
+        from membership_sync import migrate_membership_sync
+
+        with closing(self.hub.get_db()) as db:
+            db.execute("DROP TABLE membership_sync")
+            db.execute("""INSERT INTO application (accepted, username, realname, nickname, email, address,
+                          oidc_issuer, oidc_subject, membership_type)
+                          VALUES (1, 'previous-name', 'New', '', '', '', ?, ?, 'remote')""", (ISSUER, SUBJECT))
+            db.execute("""INSERT INTO application (accepted, username, realname, nickname, email, address)
+                          VALUES (1, 'unmatched', 'Unmatched', '', '', '')""")
+            db.commit()
+        migrate_membership_sync()
+        migrate_membership_sync()
+        self.sign_in(director=True)
+        path = '/hub/admin/members'
+        page = self.client.get(path)
+        self.assertIn('Application 2 · unmatched', page.text)
+        self.assertIn('Retry Keycloak sync', page.text)
+        csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)[1]
+        with patch('membership_sync.sync_membership_groups') as sync:
+            response = self.client.post(path + '/sync', data={'username': 'fixture', 'csrf_token': csrf})
+            self.assertEqual(response.status_code, 303)
+            sync.assert_called_once_with(SUBJECT, True, True, False)
+        with closing(self.hub.get_db()) as db:
+            self.assertEqual(db.execute("SELECT status FROM membership_sync WHERE username='fixture'").fetchone()[0],
+                             'synced')
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM application WHERE accepted=1").fetchone()[0], 2)
+
+    def test_concurrent_membership_change_remains_queued(self):
+        from membership_sync import queue_membership_sync, run_membership_sync
+
+        with self.hub.write_transaction() as db:
+            queue_membership_sync(db, 'fixture')
+
+        def terminate_during_sync(*args):
+            with self.hub.write_transaction() as db:
+                db.execute("""
+                    INSERT INTO dismembered (user, timestamp, reason) VALUES ('fixture', unixepoch(), 'Ended')
+                """)
+                queue_membership_sync(db, 'fixture', revoke_director=True)
+            self.assertIn('busy', run_membership_sync('fixture'))
+
+        with patch('membership_sync.sync_membership_groups', side_effect=terminate_during_sync) as sync:
+            self.assertIn('newer membership decision', run_membership_sync('fixture'))
+            sync.assert_called_once_with(SUBJECT, True, False, False)
+        with closing(self.hub.get_db()) as db:
+            row = db.execute("SELECT status, revoke_director FROM membership_sync").fetchone()
+            self.assertEqual(tuple(row), ('pending', 1))
 
     def test_application_rejection_notification_and_reapplication(self):
         self.sign_in(director=True)
@@ -724,7 +840,9 @@ class Python3CompatibilityTest(unittest.TestCase):
     def test_membership_lifecycle_and_door_revocation(self):
         from member import Member
 
-        self.sign_in()
+        from keycloak import KeycloakSyncError
+
+        self.sign_in(director=True)
         member_client = self.client
         director = self.hub.app.test_client()
         with director.session_transaction() as session:
@@ -732,6 +850,9 @@ class Python3CompatibilityTest(unittest.TestCase):
             session['director_until'] = datetime.now(timezone.utc).timestamp() + 300
 
         with closing(self.hub.get_db()) as db:
+            db.execute("""INSERT INTO member (username, realname, nickname, email, address, key, adm,
+                                                        remote, oidc_issuer, oidc_subject)
+                          VALUES ('fixture-director', 'Director', '', '', '', 0, 0, 0, ?, 'director-subject')""", (ISSUER,))
             db.execute("UPDATE payment SET month=1, year=2000 WHERE username='fixture'")
             payments = db.execute("SELECT * FROM payment").fetchall()
             db.commit()
@@ -758,10 +879,24 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.assertEqual(director.post(terminate, data=dict(form, reason=' ', csrf_token=csrf)).status_code, 400)
         self.assertTrue(Member('fixture').is_active())
 
-        self.assertEqual(director.post(terminate, data=dict(form, csrf_token=csrf)).status_code, 303)
+        with patch('membership_sync.sync_membership_groups', side_effect=KeycloakSyncError('Remote server unavailable.')) as sync:
+            self.assertEqual(director.post(terminate, data=dict(form, csrf_token=csrf)).status_code, 303)
+            sync.assert_called_once_with(SUBJECT, False, False, True)
         self.assertEqual(director.post(terminate, data=dict(form, csrf_token=csrf)).status_code, 409)
         self.assertFalse(Member('fixture').is_active())
-        self.assertIn('Former members (1)', director.get(listing).text)
+        page = director.get(listing).text
+        self.assertIn('Former members (1)', page)
+        self.assertIn('Keycloak access revocation is incomplete.', page)
+        self.assertIn('Remote server unavailable.', page)
+        self.assertIn('Keycloak access revocation is incomplete', director.get('/hub/admin').text)
+        self.assertEqual(member_client.get('/hub/admin').status_code, 403)
+        with patch('membership_sync.sync_membership_groups') as sync:
+            retry = {'username': 'fixture', 'csrf_token': csrf}
+            for _ in range(2):
+                self.assertEqual(director.post(listing + '/sync', data=retry).status_code, 303)
+            self.assertEqual(sync.call_count, 2)
+            sync.assert_called_with(SUBJECT, False, False, True)
+        self.assertIn('Keycloak synchronised.', director.get(listing).text)
         self.assertEqual(member_client.get('/hub/').status_code, 200)
         door = member_client.get('/hub/door').text
         self.assertIn('synthetic-shared-code', door)
@@ -780,9 +915,13 @@ class Python3CompatibilityTest(unittest.TestCase):
                 self.assertEqual(response.status_code, 403)
                 self.assertIn('active membership', response.text)
             assert_old_credentials_revoked()
-            self.assertEqual(director.post(reinstate, data=dict(form, reason='Readmitted', csrf_token=csrf)).status_code, 303)
+            with patch('membership_sync.sync_membership_groups') as sync:
+                response = director.post(reinstate, data=dict(form, reason='Readmitted', csrf_token=csrf))
+                self.assertEqual(response.status_code, 303)
+                sync.assert_called_once_with(SUBJECT, True, False, True)
+            self.assertEqual(member_client.get('/hub/admin').status_code, 403)
             self.assertTrue(Member('fixture').is_active())
-            self.assertIn('Active members (1)', director.get(listing).text)
+            self.assertIn('Active members (2)', director.get(listing).text)
             assert_old_credentials_revoked()
             web_unlock.assert_not_called()
             sms_unlock.assert_not_called()

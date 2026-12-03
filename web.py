@@ -81,6 +81,7 @@ def record_access_roles(claims):
         expires = min(claims['exp'], claims['iat'] + 300)
         if expires > time():
             session['director_until'] = expires
+            session['director_issued_at'] = claims['iat']
             return expires
     return None
 

@@ -2,6 +2,9 @@
 {% block title %}Membership Applications{% endblock %}
 {% block content %}
 <h2>Membership applications</h2>
+{% for message in get_flashed_messages(category_filter=['membership_sync']) %}
+<p role="status">{{ message }} <a href="/hub/admin/members">Review membership synchronisation</a>.</p>
+{% endfor %}
 {% for application in applications %}
 {% set profile = profiles.get(application.id) %}
 {% set pending = not application.accepted and not application.ignored %}

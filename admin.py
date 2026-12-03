@@ -1,8 +1,9 @@
-from flask import request, jsonify, Response, json, redirect, abort, render_template, session
+from flask import request, jsonify, Response, json, redirect, abort, render_template, session, flash
 from collections import defaultdict
 from contextlib import closing
 from hackhub import app, get_db, write_transaction
-from member import Member, all_member, active_members, change_membership
+from member import Member, all_member, active_members, change_membership, is_active_member
+from membership_sync import ACCEPTED_APPLICATION_MATCH, queue_membership_sync, run_membership_sync
 from keycloak import complete_application_profile, user_classification, user_profile
 from status import Status, new_status
 import settings
@@ -21,8 +22,12 @@ def admin_home():
     if last_month['month'] == 0:
         last_month['month'] = 12
         last_month['year'] -= 1
+    with closing(get_db()) as db:
+        revocations = db.execute("""
+            SELECT COUNT(*) FROM membership_sync WHERE revoke_director=1 AND status!='synced'
+        """).fetchone()[0]
     return render_template('admin.html', members=[m for m in all_member() if m.is_active()],
-                           last_month=last_month)
+                           last_month=last_month, pending_revocations=revocations)
 
 @app.route('/hub/admin/payment', methods=['POST'])
 @admin_required
@@ -167,19 +172,15 @@ def admin_applications():
                 UPDATE application SET accepted=1, decided_at=unixepoch(), decided_by=? WHERE id=?
             """, (actor, application_id))
 
-    if action == 'accept':
-        import ldap
-        from ldap.dn import escape_dn_chars
+            queue_membership_sync(db, username)
 
-        connection = ldap.initialize(settings.LDAP_URI)
-        try:
-            connection.simple_bind_s(settings.LDAP_BIND_DN, settings.LDAP_PASSWORD)
-            user_dn = f"uid={escape_dn_chars(username)},{settings.LDAP_USERS_DN}"
-            connection.modify_s(settings.LDAP_MEMBERS_GROUP_DN, [
-                (ldap.MOD_ADD, "member", [user_dn.encode("utf-8")]),
-            ])
-        finally:
-            connection.unbind_s()
+    if action == 'accept':
+        error = run_membership_sync(username)
+        if error:
+            flash('Application accepted locally. Keycloak synchronisation is incomplete. ' + error,
+                  'membership_sync')
+        else:
+            flash('Application accepted and membership synchronised with Keycloak.', 'membership_sync')
 
     return redirect('/hub/admin/applications', code=303)
 
@@ -253,29 +254,50 @@ def member_list():
     with closing(get_db()) as db:
         for row in db.execute("SELECT * FROM dismembered ORDER BY timestamp DESC, id DESC"):
             history[row['user']].append(row)
-        members = db.execute("SELECT username, realname, email FROM member ORDER BY username").fetchall()
+        members = db.execute("""
+            SELECT member.username, realname, email, status AS sync_status, error AS sync_error,
+                   revoke_director
+            FROM member LEFT JOIN membership_sync USING (username) ORDER BY member.username
+        """).fetchall()
+        unmatched = db.execute(f"""
+            SELECT id, username FROM application WHERE accepted=1 AND NOT EXISTS (
+                SELECT 1 FROM member WHERE {ACCEPTED_APPLICATION_MATCH}
+            ) ORDER BY id
+        """).fetchall()
     active, former = [], []
     for member in members:
         periods = history[member['username']]
         group = former if any(period['date_reset'] is None for period in periods) else active
         group.append(member)
-    return render_template('admin_member_list.html', active=active, former=former, history=history)
+    return render_template('admin_member_list.html', active=active, former=former, history=history,
+                           unmatched=unmatched)
 
 
 @app.route('/hub/admin/members/<action>', methods=['POST'])
 @admin_required
 def update_membership(action):
-    if action not in ('terminate', 'reinstate'):
+    if action not in ('terminate', 'reinstate', 'sync'):
         abort(404)
     username = request.form.get('username')
     reason = request.form.get('reason', '').strip()
-    if not username or not reason:
-        abort(400, 'A member and a reason are required.')
+    if not username or (action != 'sync' and not reason):
+        abort(400, 'A member and a reason are required for membership changes.')
     with write_transaction() as db:
         if db.execute("SELECT 1 FROM member WHERE username=?", (username,)).fetchone() is None:
             abort(404)
-        if not change_membership(db, username, action == 'reinstate', reason, session['username']):
+        if action != 'sync' and not change_membership(db, username, action == 'reinstate', reason,
+                                                       session['username']):
             abort(409, 'Membership has already changed.')
+        active = is_active_member(db, username)
+        queue_membership_sync(db, username, revoke_director=action != 'sync' or not active)
+
+    error = run_membership_sync(username)
+    if error and not active:
+        flash('Local access is revoked. KEYCLOAK ACCESS REVOCATION IS INCOMPLETE. ' + error, 'membership_sync')
+    elif error:
+        flash('Keycloak synchronisation is incomplete. ' + error, 'membership_sync')
+    else:
+        flash('Membership synchronised with Keycloak.', 'membership_sync')
     return redirect('/hub/admin/members', code=303)
 
 

@@ -1,20 +1,15 @@
 # Settings
 SQLITE_DB = "/home/hackhub/hackhub.db"
-#LDAP_URI = "ldap://localhost"
-#LDAP_BIND_DN = "uid=id-admin,ou=special-users,dc=57north,dc=org,dc=uk"
-#LDAP_MEMBERS_GROUP_DN = "cn=members,ou=groups,dc=57north,dc=org,dc=uk"
-#LDAP_USERS_DN = "ou=users,dc=57north,dc=org,dc=uk"
 
-LDAP_URI = "ldaps://sso.57north.org.uk"
-LDAP_BIND_DN = "uid=admin,ou=Administrators,dc=57north,dc=org,dc=uk"
-LDAP_MEMBERS_GROUP_DN = "cn=Members,ou=Groups,dc=57north,dc=org,dc=uk"
-LDAP_USERS_DN = "ou=Users,dc=57north,dc=org,dc=uk"
 
 EMAIL_LIST_PATH = None
 DOOR_CODE = None
 status_api_secrets = {}
 MESSAGES_FILE = "msgs.txt"
 KEYCLOAK_OIDC_CLIENT_UUID = ""
+KEYCLOAK_MEMBERS_GROUP_UUID = ""
+KEYCLOAK_REMOTE_GROUP_UUID = ""
+KEYCLOAK_DIRECTORS_GROUP_UUID = ""
 MONTHLY_SUBSCRIPTION_RATES = {"standard": "20.00", "remote": "2.50"}
 MEMBERSHIP_ARTICLES_URL = "https://57north.org.uk/about"
 

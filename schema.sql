@@ -1,4 +1,6 @@
 
+DROP TABLE IF EXISTS membership_sync;
+
 drop table if exists member;
 create table member (
   id integer primary key autoincrement,
@@ -17,6 +19,15 @@ create table member (
   oidc_subject text
 );
 CREATE UNIQUE INDEX member_oidc_identity ON member (oidc_issuer, oidc_subject);
+
+CREATE TABLE membership_sync (
+    username TEXT PRIMARY KEY REFERENCES member(username),
+    revision INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending',
+    revoke_director INTEGER NOT NULL DEFAULT 0,
+    director_after INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);
 
 drop table if exists payment;
 create table payment (

@@ -4,12 +4,37 @@
 <h2>Membership</h2>
 <p><a href="/hub/admin/identity">Link a Keycloak account</a></p>
 <p>Membership changes take effect immediately.</p>
+{% for message in get_flashed_messages(category_filter=['membership_sync']) %}
+<p role="alert">{{ message }}</p>
+{% endfor %}
+{% if unmatched %}
+<p role="alert">Accepted applications without a matching local member record require review.</p>
+<ul>
+{% for application in unmatched %}
+    <li>Application {{ application.id }} · {{ application.username }}</li>
+{% endfor %}
+</ul>
+{% endif %}
 {% for title, members, action in [('Active members', active, 'terminate'), ('Former members', former, 'reinstate')] %}
 <h3>{{ title }} ({{ members|length }})</h3>
 {% for member in members %}
 <section>
 <h4>{{ member.realname }} ({{ member.username }})</h4>
 <p>{{ member.email }} · <a href="{{ url_for('admin_requiredpayment_hist', u=member.username) }}">Payment history</a></p>
+{% if member.sync_status == 'synced' %}
+<p>Keycloak synchronised.</p>
+{% elif member.sync_status and (action == 'reinstate' or member.revoke_director) %}
+<p role="alert"><strong>Keycloak access revocation is incomplete.</strong> {{ member.sync_error or 'Queued for retry.' }}</p>
+{% elif member.sync_status %}
+<p role="alert">Keycloak synchronisation is incomplete. {{ member.sync_error or 'Queued for retry.' }}</p>
+{% else %}
+<p>Keycloak membership synchronisation has not been checked.</p>
+{% endif %}
+<form action="{{ url_for('admin_requiredupdate_membership', action='sync') }}" method="post">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="username" value="{{ member.username }}">
+    <button type="submit">{{ 'Retry Keycloak sync' if member.sync_status in ('pending', 'failed') else 'Reconcile with Keycloak' }}</button>
+</form>
 <form action="{{ url_for('admin_requiredupdate_membership', action=action) }}" method="post">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
     <input type="hidden" name="username" value="{{ member.username }}">
