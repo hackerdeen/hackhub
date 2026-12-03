@@ -10,7 +10,7 @@
 {% set profile = profiles.get(application.id) %}
 {% set pending = not application.accepted and not application.ignored %}
 <section>
-    <h3>{{ profile.legal_name if profile and profile.legal_name else application.realname or application.username }}</h3>
+    <h3>{{ profile.legal_name if profile and profile.legal_name else application.username }}</h3>
     {% if profile %}
     <dl>
         <dt>Keycloak username</dt><dd>{{ profile.username or 'Missing' }}</dd>
@@ -69,7 +69,7 @@
     {% elif job.status == 'manual' %}
     recorded manually.
     {% elif job.status == 'expired' %}
-    expired. {{ job.error }}
+    expired. {{ job.error or 'Manual follow-up required.' }}
     {% elif job.status == 'failed' %}
     failed after {{ job.attempts }} attempt(s). {{ job.error }}
     {% if job.retry_attempts < max_attempts %}Automatic retry is scheduled.{% endif %}

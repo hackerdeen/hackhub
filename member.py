@@ -1,48 +1,18 @@
 import hackhub
 import time
 from contextlib import closing
-from itertools import *
 from datetime import date
 
 class Member:
     
-    schema = [
-            'id',
-            'username',
-            'realname',
-            'nickname',
-            'email',
-            'irc',
-            'twitter',
-            'github',
-            'address',
-            'key',
-            'adm',
-            'remote'
-        ]
-    
     def __init__(self, username):
         self.username = username
-        if self.refresh_profile() == False:
-            raise Exception("No such member")
-                
-    def refresh_profile(self):
-        db = hackhub.get_db()
-        cur = db.cursor()
-        cur.execute(f"SELECT {', '.join(self.schema)} FROM member WHERE username=?", (
-                    self.username,
-                    ))
-        profile = cur.fetchone()
-        self.profile = {}
-        if profile == None:
-            return False
-        for i in range(0, len(profile)):
-            self.profile[Member.schema[i]] = profile[i]
-        return True
-        
-    def get_profile(self):
-        return self.profile
-    
+        with closing(hackhub.get_db()) as db:
+            row = db.execute("SELECT key FROM member WHERE username=?", (username,)).fetchone()
+        if row is None:
+            raise LookupError("No such member")
+        self.keyholder = bool(row['key'])
+
     def add_payment(self, month, year, admin=None):
         db = hackhub.get_db()
         cur = db.cursor()
@@ -97,56 +67,9 @@ class Member:
         return res
                 
     def is_keyholder(self):
-        return self.profile['key']
+        return self.keyholder
 
-    def update_profile(self, details):
-        for key in list(details.keys()):
-            if key in Member.schema:
-                db = hackhub.get_db()
-                cur = db.cursor()
-                cur.execute("update member set %s=? where username=?" % (key,),
-                        (details[key], self.username))
-                db.commit()
-        self.refresh_profile()
 
-    def get_email_prefs(self):
-        db = hackhub.get_db()
-        cur = db.cursor()
-        cur.execute("SELECT code, description, def FROM email_events")
-        em_e = cur.fetchall()
-        prefs = {}
-        for ev in em_e:
-            cur.execute("SELECT pref FROM email_prefs WHERE user = ? AND code = ?",
-                        (self.username, ev[0]))
-            p = cur.fetchall()
-            if len(p) == 0:
-                prefs[ev[0]] = ev[2]
-            else:
-                prefs[ev[0]] = p[0][0]
-        return prefs
-
-    def set_email_pref(self, code, pref):
-        db = hackhub.get_db()
-        cur = db.cursor()
-        cur.execute("SELECT def FROM email_events WHERE code = ?", (code,))
-        default = cur.fetchone()
-        if not default:
-            raise Exception("No event found with code %s", code)
-        if pref == default[0]:
-            cur.execute("DELETE FROM email_prefs WHERE user = ? and code = ?",
-                        (self.username, code))
-        else:
-            cur.execute("SELECT * FROM email_prefs WHERE user = ? and code = ?",
-                        (self.username, code))
-            if cur.fetchone():
-                cur.execute("UPDATE email_prefs SET pref = ? WHERE user = ? AND code = ?",
-                            (pref, self.username, code))
-            else:
-                cur.execute("INSERT INTO email_prefs (user, code, pref) VALUES (?, ?, ?)",
-                            (self.username, code, pref))
-        db.commit()
-    
-                
 def is_active_member(db, username):
     return db.execute("""
         SELECT 1 FROM member WHERE username=? AND NOT EXISTS (
@@ -181,19 +104,19 @@ def change_membership(db, username, reinstate, reason, director):
     else:
         changed = db.execute("""
             INSERT INTO dismembered (user, timestamp, reason, terminated_by, register_name)
-            SELECT ?, ?, ?, ?, COALESCE(
-                (SELECT NULLIF(legal_name, '') FROM member_register_details WHERE username=?),
-                (SELECT NULLIF(realname, '') FROM member WHERE username=?)
-            ) WHERE NOT EXISTS (
+            SELECT ?, ?, ?, ?, (SELECT NULLIF(legal_name, '') FROM member_register_details WHERE username=?)
+            WHERE NOT EXISTS (
                 SELECT 1 FROM dismembered WHERE user=? AND date_reset IS NULL
             )
-        """, (username, timestamp, reason, director, username, username, username)).rowcount
+        """, (username, timestamp, reason, director, username, username)).rowcount
     if changed:
         if not reinstate:
             from offices import end_directorship, office_date
 
             member_id = db.execute("SELECT id FROM member WHERE username=?", (username,)).fetchone()[0]
             end_directorship(db, member_id, office_date(timestamp).isoformat(), director, timestamp)
+            db.execute("UPDATE member_register_details SET postal_address='', email='' WHERE username=?",
+                       (username,))
         revoke_door_credentials(db, username)
     return bool(changed)
 

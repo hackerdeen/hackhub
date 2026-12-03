@@ -73,9 +73,11 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.client = self.hub.app.test_client()
         with closing(self.hub.get_db()) as db:
             db.execute("INSERT INTO status VALUES (1, 1, 'Synthetic open', 'fixture', '2000-01-01')")
-            db.execute("""INSERT INTO member (username, realname, nickname, email, address, key, adm, remote)
-                          VALUES ('fixture', 'Élise Fixture', 'fixture', 'test@example.invalid', '', 0, 1, 0)""")
+            db.execute("""INSERT INTO member (username, key, remote)
+                          VALUES ('fixture', 0, 0)""")
             db.execute("UPDATE member SET oidc_issuer=?, oidc_subject=?", (ISSUER, SUBJECT))
+            db.execute("""INSERT INTO member_register_details VALUES
+                          ('fixture', 'Élise Fixture', 'Fixture Address', 'test@example.invalid', 0)""")
             today = datetime.now(timezone.utc)
             db.execute("INSERT INTO payment (username, month, year) VALUES ('fixture', ?, ?)",
                        (today.month, today.year))
@@ -102,8 +104,7 @@ class Python3CompatibilityTest(unittest.TestCase):
             tables = {row[0] for row in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence'")}
             self.assertEqual(tables, {'member', 'payment', 'status', 'events', 'treasurer',
-                                     'balance', 'dismembered', 'door_codes', 'email_events',
-                                     'email_prefs', 'application', 'url_codes', 'membership_sync',
+                                     'balance', 'dismembered', 'application', 'url_codes', 'membership_sync',
                                      'member_register_details', 'member_register_snapshots',
                                      'director_appointments', 'treasurer_appointments', 'application_email_outbox'})
         with self.assertRaises(FileExistsError):
@@ -303,9 +304,6 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertEqual(self.client.get('/hub/admin', base_url=LOGOUT_REDIRECT).location, '/hub/login')
 
     def test_director_authorisation_and_revocation(self):
-        with closing(self.hub.get_db()) as db:
-            db.execute("UPDATE member SET adm=0 WHERE username='fixture'")
-            db.commit()
         with ExitStack() as stack:
             state, _ = self.oidc_provider(stack, resources={CLIENT_ID: {'roles': ['director']}})
             self.assertEqual(self.oidc_callback(state).location, '/hub/')
@@ -317,11 +315,12 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.assertEqual(visit('/hub/admin').status_code, 200)
         self.assertEqual(visit('/hub/admin/payment_dashboard').status_code, 200)
         csrf = self.admin_form_token(self.client, '/hub/admin', LOGOUT_REDIRECT)
-        with patch('admin.Member.add_payment') as add_payment:
-            response = self.client.post('/hub/admin/payment', base_url=LOGOUT_REDIRECT,
-                                        data={'username': 'fixture', 'csrf_token': csrf})
-            self.assertEqual(response.location, '/hub/admin')
-            add_payment.assert_called_once()
+        response = self.client.post('/hub/admin/payment', base_url=LOGOUT_REDIRECT,
+                                    data={'username': 'fixture', 'csrf_token': csrf})
+        self.assertEqual(response.location, '/hub/admin')
+        with closing(self.hub.get_db()) as db:
+            payment = db.execute("SELECT username, admin FROM payment ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertEqual(tuple(payment), ('fixture', 'fixture'))
         with patch('admin.render_template', return_value='balance') as render:
             self.assertEqual(visit('/hub/admin/balance').data, b'balance')
             render.assert_called_once_with('admin_balance.html')
@@ -399,8 +398,8 @@ class Python3CompatibilityTest(unittest.TestCase):
             ).text)
         with closing(self.hub.get_db()) as db:
             row, = db.execute('SELECT * FROM application').fetchall()
-            self.assertEqual((row['username'], row['email'], row['oidc_issuer'], row['oidc_subject']),
-                             ('current-name', 'new@example.invalid', ISSUER, 'applicant-subject'))
+            self.assertEqual((row['username'], row['oidc_issuer'], row['oidc_subject']),
+                             ('current-name', ISSUER, 'applicant-subject'))
             self.assertEqual((row['membership_type'], row['adult_confirmed'], row['distance_confirmed'],
                               row['articles_agreed']), ('remote', 1, 1, 1))
             job, = db.execute("SELECT application_id, kind, status FROM application_email_outbox").fetchall()
@@ -410,11 +409,13 @@ class Python3CompatibilityTest(unittest.TestCase):
         import application_email as mail
 
         with self.hub.write_transaction() as db:
-            db.execute("""INSERT INTO application (username, realname, nickname, email, address, membership_type, received)
-                          VALUES ('new', 'New Applicant', '', 'private@example.invalid', 'Private Street', 'remote', 1)""")
+            db.execute("""INSERT INTO application (username, membership_type, received)
+                          VALUES ('new', 'remote', 1)""")
+            db.execute("UPDATE application SET oidc_issuer=?, oidc_subject='new-subject'", (ISSUER,))
             mail.queue_email(db, 1, 'received')
             mail.queue_email(db, 1, 'received')
-        with patch.multiple(mail.settings, APPLICATION_EMAIL_ENABLED=True, SMTP_HOST='smtp.example.invalid',
+        profile = {'legal_name': 'New Applicant', 'username': 'new'}
+        with patch.object(mail, 'user_profile', return_value=profile), patch.multiple(mail.settings, APPLICATION_EMAIL_ENABLED=True, SMTP_HOST='smtp.example.invalid',
                             SMTP_USERNAME='fixture', SMTP_PASSWORD='test-secret',
                             APPLICATION_EMAIL_DIRECTORS='directors@example.invalid',
                             HACKHUB_PUBLIC_URL='https://public.example.invalid'), patch.object(mail.smtplib, 'SMTP') as smtp:
@@ -444,10 +445,8 @@ class Python3CompatibilityTest(unittest.TestCase):
         profile = {'username': 'new', 'legal_name': 'New Applicant',
                    'email': 'current@example.invalid', 'postal_address': 'Current Address'}
         with self.hub.write_transaction() as db:
-            db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer,
-                          oidc_subject, membership_type, adult_confirmed, distance_confirmed, articles_agreed)
-                          VALUES ('new', 'New Applicant', '', 'old@example.invalid', 'Old Address', ?,
-                                  'new-subject', 'remote', 1, 1, 1)""", (ISSUER,))
+            db.execute("""INSERT INTO application (username, oidc_issuer, oidc_subject, membership_type, adult_confirmed, distance_confirmed, articles_agreed)
+                          VALUES ('new', ?, 'new-subject', 'remote', 1, 1, 1)""", (ISSUER,))
         self.sign_in(director=True)
         path = '/hub/admin/applications'
         with patch('admin.user_profile', return_value=profile):
@@ -493,8 +492,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         profile = {'legal_name': 'Current Name', 'email': 'current@example.invalid'}
         with self.hub.write_transaction() as db:
             for subject in ('new-subject', 'other-subject'):
-                db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer,
-                              oidc_subject) VALUES (?, 'Old Name', '', '', '', ?, ?)""", (subject, ISSUER, subject))
+                db.execute("""INSERT INTO application (username, oidc_issuer, oidc_subject) VALUES (?, ?, ?)""", (subject, ISSUER, subject))
         self.sign_in(director=True)
         path = '/hub/admin/applications'
         csrf = self.admin_form_token(self.client, path)
@@ -536,10 +534,12 @@ class Python3CompatibilityTest(unittest.TestCase):
         import application_email as mail
 
         with self.hub.write_transaction() as db:
-            db.execute("""INSERT INTO application (username, realname, nickname, email, address, received)
-                          VALUES ('new', 'New Applicant', '', '', '', 1)""")
+            db.execute("""INSERT INTO application (username, received)
+                          VALUES ('new', 1)""")
+            db.execute("UPDATE application SET oidc_issuer=?, oidc_subject='new-subject'", (ISSUER,))
             mail.queue_email(db, 1, 'received')
-        with patch.multiple(mail.settings, APPLICATION_EMAIL_ENABLED=True, SMTP_HOST='smtp.example.invalid',
+        profile = {'legal_name': 'New Applicant', 'username': 'new'}
+        with patch.object(mail, 'user_profile', return_value=profile), patch.multiple(mail.settings, APPLICATION_EMAIL_ENABLED=True, SMTP_HOST='smtp.example.invalid',
                             SMTP_PORT=465, SMTP_TLS_MODE='implicit',
                             APPLICATION_EMAIL_DIRECTORS='directors@example.invalid',
                             HACKHUB_PUBLIC_URL='https://public.example.invalid'), patch.object(mail.smtplib, 'SMTP_SSL') as smtp:
@@ -559,8 +559,8 @@ class Python3CompatibilityTest(unittest.TestCase):
         with self.hub.write_transaction() as db:
             db.execute('DROP TABLE application_email_outbox')
             db.execute('ALTER TABLE application DROP COLUMN decision_note')
-            db.execute("""INSERT INTO application (accepted, username, realname, nickname, email, address, decided_at)
-                          VALUES (1, 'legacy', 'Legacy Name', '', 'old@example.invalid', '', 1)""")
+            db.execute("""INSERT INTO application (accepted, username, decided_at)
+                          VALUES (1, 'legacy', 1)""")
         mail.migrate_application_email()
         mail.migrate_application_email()
         with patch.object(mail.settings, 'APPLICATION_EMAIL_ENABLED', True), patch.object(mail, 'send_email') as send:
@@ -655,7 +655,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.assertEqual(self.client.get('/hub/profile/edit').status_code, 404)
         self.assertEqual(self.client.post('/hub/profile/edit', data={'email': 'new@example.invalid'}).status_code, 404)
         with closing(self.hub.get_db()) as db:
-            self.assertEqual(db.execute("SELECT email FROM member WHERE username='fixture'").fetchone()[0],
+            self.assertEqual(db.execute("SELECT email FROM member_register_details WHERE username='fixture'").fetchone()[0],
                              'test@example.invalid')
 
     def test_standing_order_uses_keycloak_payment_reference(self):
@@ -714,41 +714,16 @@ class Python3CompatibilityTest(unittest.TestCase):
                         self.assertIn('Your membership classification is unavailable.', result.text)
                         self.assertEqual(self.client.get('/hub/', base_url=LOGOUT_REDIRECT).status_code, 200)
 
-    def test_director_reads_effective_keycloak_roles(self):
-        self.sign_in(director=True, classification='remote')
-        path = '/hub/admin/profile?u=fixture'
-        client_uuid = '404d3839-2fe1-4c40-b305-05ca317123ff'
-        with closing(self.hub.get_db()) as db:
-            db.execute("UPDATE member SET remote=1 WHERE username='fixture'")
-            db.commit()
-        with patch.multiple('keycloak.settings', KEYCLOAK_OIDC_CLIENT_UUID=client_uuid,
-                            KEYCLOAK_SERVICE_CLIENT_ID=SERVICE_CLIENT,
-                            KEYCLOAK_SERVICE_CLIENT_SECRET=SERVICE_SECRET), patch(
-            'keycloak.requests.post', return_value=Mock(status_code=200, json=Mock(
-                return_value={'access_token': 'synthetic-service-token'},
-            )),
-        ) as post, patch('keycloak.requests.get') as get:
-            for names, label in [(['member', 'remote'], 'Remote'), (['member'], 'Standard'), ([], 'Unavailable')]:
-                get.return_value = Mock(status_code=200, json=Mock(return_value=[
-                    {'name': name, 'clientRole': True, 'containerId': client_uuid} for name in names
-                ]))
-                page = self.client.get(path)
-                self.assertIn(f'Membership classification</th><td>{label}</td>', page.text)
-                self.assertNotIn('name="remote"', page.text)
-            get.assert_called_with(
-                f'https://sso.example.invalid/admin/realms/test/users/{SUBJECT}/role-mappings/clients/{client_uuid}/composite',
-                headers={'Authorization': 'Bearer synthetic-service-token'}, timeout=5, allow_redirects=False,
-            )
-            post.assert_called_with(PROTOCOL + '/token', data={'grant_type': 'client_credentials'},
-                                    auth=(SERVICE_CLIENT, SERVICE_SECRET), timeout=5, allow_redirects=False)
-            get.return_value = Mock(status_code=403)
-            self.assertIn('Membership classification</th><td>Unavailable</td>', self.client.get(path).text)
-            csrf = self.admin_form_token(self.client, path)
-            self.assertEqual(self.client.post('/hub/admin/profile', data={
-                'username': 'fixture', 'remote': '0', 'csrf_token': csrf,
-            }).status_code, 302)
-        with closing(self.hub.get_db()) as db:
-            self.assertEqual(db.execute("SELECT remote FROM member WHERE username='fixture'").fetchone()[0], 1)
+    def test_director_can_update_keyholder_without_legacy_profile(self):
+        self.sign_in(director=True)
+        path = '/hub/admin/members'
+        form = {'username': 'fixture', 'key': '1'}
+        self.assertEqual(self.client.get('/hub/admin/profile?u=fixture').status_code, 404)
+        self.assertEqual(self.client.post('/hub/admin/keyholder', data=form).status_code, 403)
+        form['csrf_token'] = self.admin_form_token(self.client, path)
+        self.assertEqual(self.client.post('/hub/admin/keyholder', data=form).status_code, 303)
+        from member import Member
+        self.assertTrue(Member('fixture').is_keyholder())
 
     def test_identity_migration_preserves_data_and_enforces_uniqueness(self):
         from sqlite3 import IntegrityError
@@ -768,9 +743,8 @@ class Python3CompatibilityTest(unittest.TestCase):
             db.execute("UPDATE member SET oidc_issuer=?, oidc_subject=?", (ISSUER, SUBJECT))
             with self.assertRaises(IntegrityError):
                 db.execute("""
-                    INSERT INTO member (username, realname, nickname, email, address, key, adm, remote,
-                                        oidc_issuer, oidc_subject)
-                    VALUES ('other', '', '', '', '', 0, 0, 0, ?, ?)
+                    INSERT INTO member (username, key, remote, oidc_issuer, oidc_subject)
+                    VALUES ('other', 0, 0, ?, ?)
                 """, (ISSUER, SUBJECT))
 
     def test_oidc_rejects_invalid_responses(self):
@@ -789,10 +763,8 @@ class Python3CompatibilityTest(unittest.TestCase):
     def test_approval_synchronises_remote_membership(self):
         self.sign_in(director=True)
         with closing(self.hub.get_db()) as db:
-            db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer,
-                          oidc_subject, membership_type, adult_confirmed, distance_confirmed, articles_agreed)
-                          VALUES ('old-name', 'Old Name', '', 'old@example.invalid', 'Old Address', ?,
-                                  'new-subject', 'remote', 1, 1, 1)""", (ISSUER,))
+            db.execute("""INSERT INTO application (username, oidc_issuer, oidc_subject, membership_type, adult_confirmed, distance_confirmed, articles_agreed)
+                          VALUES ('old-name', ?, 'new-subject', 'remote', 1, 1, 1)""", (ISSUER,))
             db.commit()
         profile = {'username': 'élise, test', 'legal_name': 'Élise Test',
                    'email': 'app@example.invalid', 'postal_address': 'Current Address'}
@@ -809,10 +781,11 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertEqual(self.client.post(path, data=form).status_code, 409)
             sync.assert_called_once_with('new-subject', True, True, False)
         with closing(self.hub.get_db()) as db:
-            member = db.execute("SELECT remote, oidc_issuer, oidc_subject, address FROM member WHERE username='élise, test'").fetchone()
+            member = db.execute("""SELECT remote, oidc_issuer, oidc_subject, postal_address FROM member
+                JOIN member_register_details USING (username) WHERE username='élise, test'""").fetchone()
             self.assertEqual(tuple(member), (1, ISSUER, 'new-subject', 'Current Address'))
-            decision = db.execute("SELECT accepted, decided_by, decided_at, address FROM application").fetchone()
-            self.assertEqual((decision['accepted'], decision['decided_by'], decision['address']), (1, 'fixture', 'Old Address'))
+            decision = db.execute("SELECT accepted, decided_by, decided_at FROM application").fetchone()
+            self.assertEqual((decision['accepted'], decision['decided_by']), (1, 'fixture'))
             self.assertIsNotNone(decision['decided_at'])
 
     def test_keycloak_group_operations_are_idempotent_and_scoped(self):
@@ -901,11 +874,10 @@ class Python3CompatibilityTest(unittest.TestCase):
 
         with closing(self.hub.get_db()) as db:
             db.execute("DROP TABLE membership_sync")
-            db.execute("""INSERT INTO application (accepted, username, realname, nickname, email, address,
-                          oidc_issuer, oidc_subject, membership_type)
-                          VALUES (1, 'previous-name', 'New', '', '', '', ?, ?, 'remote')""", (ISSUER, SUBJECT))
-            db.execute("""INSERT INTO application (accepted, username, realname, nickname, email, address)
-                          VALUES (1, 'unmatched', 'Unmatched', '', '', '')""")
+            db.execute("""INSERT INTO application (accepted, username, oidc_issuer, oidc_subject, membership_type)
+                          VALUES (1, 'previous-name', ?, ?, 'remote')""", (ISSUER, SUBJECT))
+            db.execute("""INSERT INTO application (accepted, username)
+                          VALUES (1, 'unmatched')""")
             db.commit()
         migrate_membership_sync()
         migrate_membership_sync()
@@ -948,10 +920,8 @@ class Python3CompatibilityTest(unittest.TestCase):
     def test_application_rejection_notification_and_reapplication(self):
         self.sign_in(director=True)
         with closing(self.hub.get_db()) as db:
-            db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer,
-                          oidc_subject, membership_type, adult_confirmed, articles_agreed)
-                          VALUES ('new', 'New', '', 'new@example.invalid', 'Old Address', ?,
-                                  'new-subject', 'standard', 1, 1)""", (ISSUER,))
+            db.execute("""INSERT INTO application (username, oidc_issuer, oidc_subject, membership_type, adult_confirmed, articles_agreed)
+                          VALUES ('new', ?, 'new-subject', 'standard', 1, 1)""", (ISSUER,))
             db.commit()
         path = '/hub/admin/applications'
         csrf = self.admin_form_token(self.client, path)
@@ -977,10 +947,9 @@ class Python3CompatibilityTest(unittest.TestCase):
                                     'adult_confirmed': 'yes', 'articles_agreed': 'yes'}).status_code, 303)
         with closing(self.hub.get_db()) as db:
             rejected, pending = db.execute("SELECT * FROM application ORDER BY id").fetchall()
-            self.assertEqual((rejected['ignored'], rejected['decided_by'], rejected['notified_by'],
-                              rejected['address']), (1, 'fixture', 'fixture', 'Old Address'))
+            self.assertEqual((rejected['ignored'], rejected['decided_by'], rejected['notified_by']), (1, 'fixture', 'fixture'))
             self.assertGreaterEqual(rejected['notified_at'], rejected['decided_at'])
-            self.assertEqual((pending['ignored'], pending['address']), (0, 'New Address'))
+            self.assertEqual(pending['ignored'], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM member").fetchone()[0], 1)
 
     def test_application_migration_preserves_legacy_records(self):
@@ -1006,11 +975,11 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.hub.migrate_membership_applications()
         with closing(self.hub.get_db()) as db:
             row = db.execute("SELECT * FROM application WHERE id=7").fetchone()
-            self.assertEqual(tuple(row)[:12], legacy)
+            self.assertEqual(tuple(row)[:8], legacy[:3] + legacy[7:])
             self.assertIsNone(row['decided_at'])
             new_application = """
-                INSERT INTO application (username, realname, nickname, email, address, oidc_issuer, oidc_subject)
-                VALUES ('legacy', 'Name', '', 'email@example.invalid', 'Address', ?, 'legacy-subject')
+                INSERT INTO application (username, oidc_issuer, oidc_subject)
+                VALUES ('legacy', ?, 'legacy-subject')
             """
             self.assertEqual(db.execute(new_application, (ISSUER,)).lastrowid, 43)
             with self.assertRaises(IntegrityError):
@@ -1128,9 +1097,8 @@ class Python3CompatibilityTest(unittest.TestCase):
             session['director_until'] = datetime.now(timezone.utc).timestamp() + 300
 
         with closing(self.hub.get_db()) as db:
-            db.execute("""INSERT INTO member (username, realname, nickname, email, address, key, adm,
-                                                        remote, oidc_issuer, oidc_subject)
-                          VALUES ('fixture-director', 'Director', '', '', '', 0, 0, 0, ?, 'director-subject')""", (ISSUER,))
+            db.execute("""INSERT INTO member (username, key, remote, oidc_issuer, oidc_subject)
+                          VALUES ('fixture-director', 0, 0, ?, 'director-subject')""", (ISSUER,))
             db.execute("UPDATE payment SET month=1, year=2000 WHERE username='fixture'")
             payments = db.execute("SELECT * FROM payment").fetchall()
             db.commit()
@@ -1239,7 +1207,6 @@ class Python3CompatibilityTest(unittest.TestCase):
             db.execute("""INSERT INTO dismembered (user, timestamp, reason, date_reset, reason_reset)
                           VALUES ('fixture', 10, 'Original reason', 20, 'Original reinstatement')""")
             db.execute("INSERT INTO url_codes (code, username) VALUES ('legacy-url', 'fixture')")
-            db.execute("INSERT INTO door_codes (user, code, created) VALUES ('fixture', 'LEGACY SMS', 5)")
             db.commit()
         migrate_membership()
         migrate_membership()
@@ -1249,23 +1216,21 @@ class Python3CompatibilityTest(unittest.TestCase):
                 'user', 'timestamp', 'reason', 'date_reset', 'reason_reset', 'terminated_by', 'reinstated_by',
             )), ('fixture', 10, 'Original reason', 20, 'Original reinstatement', None, None))
             self.assertEqual(db.execute("SELECT count(*) FROM url_codes").fetchone()[0], 0)
-            sms = db.execute("SELECT user, code, created, used FROM door_codes").fetchone()
-            self.assertEqual(tuple(sms), ('fixture', 'LEGACY SMS', 5, None))
 
     def test_company_register_and_snapshot(self):
         path = '/hub/admin/company-records'
         self.sign_in(director=True)
         with closing(self.hub.get_db()) as db:
             db.execute("""
-                INSERT INTO application (accepted, username, realname, nickname, email, address,
-                    oidc_issuer, oidc_subject, membership_type, decided_at)
-                VALUES (1, 'former-keycloak-name', 'Old Legal Name', '', '', '', ?, ?, 'remote',
-                    unixepoch('2024-01-02'))
+                INSERT INTO application (accepted, username, oidc_issuer, oidc_subject, membership_type, decided_at)
+                VALUES (1, 'former-keycloak-name', ?, ?, 'remote', unixepoch('2024-01-02'))
             """, (ISSUER, SUBJECT))
             db.execute("""
-                INSERT INTO member (username, realname, nickname, email, address, key, adm, remote)
-                VALUES ('unlinked', 'Unlinked Member', '', '', 'Stored Address', 0, 0, 0)
+                INSERT INTO member (username, key, remote)
+                VALUES ('unlinked', 0, 0)
             """)
+            db.execute("""INSERT INTO member_register_details VALUES
+                          ('unlinked', 'Unlinked Member', 'Stored Address', '', 0)""")
             db.execute("""
                 INSERT INTO dismembered (user, timestamp, reason, date_reset, register_name)
                 VALUES ('fixture', unixepoch('2024-04-03'), 'Ended', unixepoch('2024-07-04'), 'Historic Recorded Name'),
@@ -1385,7 +1350,9 @@ class Python3CompatibilityTest(unittest.TestCase):
                 VALUES ('fixture', 'Last Verified Name', 'Last Address', 'last@example.invalid', unixepoch())
             """)
             self.assertTrue(change_membership(db, 'fixture', False, 'Resigned', 'director'))
-            db.execute("UPDATE member SET realname='Different Name', oidc_subject=NULL WHERE username='fixture'")
+            db.execute("UPDATE member SET oidc_subject=NULL WHERE username='fixture'")
+            self.assertEqual(tuple(db.execute("SELECT postal_address, email FROM member_register_details").fetchone()),
+                             ('', ''))
             self.assertEqual(db.execute("""
                 SELECT register_name FROM dismembered WHERE user='fixture' AND date_reset IS NULL
             """).fetchone()[0], 'Last Verified Name')
@@ -1395,9 +1362,8 @@ class Python3CompatibilityTest(unittest.TestCase):
         path = '/hub/admin/company-records/directors'
         with self.hub.write_transaction() as db:
             member_id = db.execute("""
-                INSERT INTO member (username, realname, nickname, email, address, key, adm, remote,
-                                    oidc_issuer, oidc_subject)
-                VALUES ('office-member', 'Stored Director', '', '', '', 0, 0, 0, ?, 'office-subject')
+                INSERT INTO member (username, key, remote, oidc_issuer, oidc_subject)
+                VALUES ('office-member', 0, 0, ?, 'office-subject')
             """, (ISSUER,)).lastrowid
         remote_profile = {'legal_name': 'Keycloak Director', 'email': 'director@example.invalid',
                           'postal_address': 'Director Street'}
@@ -1504,8 +1470,8 @@ class Python3CompatibilityTest(unittest.TestCase):
 
         with self.hub.write_transaction() as db:
             other = db.execute("""
-                INSERT INTO member (username, realname, nickname, email, address, key, adm, remote)
-                VALUES ('other', 'Other', '', '', '', 0, 0, 0)
+                INSERT INTO member (username, key, remote)
+                VALUES ('other', 0, 0)
             """).lastrowid
             record_office_change(db, 1, 'appoint', '2024-01-01', 'director')
             record_office_change(db, other, 'appoint', '2024-01-01', 'director')

@@ -19,8 +19,9 @@ import settings
 def migrate_company_records():
     with write_transaction() as db:
         columns = {row['name'] for row in db.execute("PRAGMA table_info(dismembered)")}
-        if 'register_name' not in columns:
-            db.execute("ALTER TABLE dismembered ADD COLUMN register_name TEXT")
+        for column in ('register_name', 'legacy_name'):
+            if column not in columns:
+                db.execute(f"ALTER TABLE dismembered ADD COLUMN {column} TEXT")
         db.execute("""
             CREATE TABLE IF NOT EXISTS member_register_details (
                 username TEXT PRIMARY KEY REFERENCES member(username), legal_name TEXT NOT NULL,
@@ -52,7 +53,7 @@ def _register():
         db.execute('BEGIN')
         captured_at = db.execute("SELECT unixepoch()").fetchone()[0]
         members = {row['username']: row for row in db.execute(f"""
-            SELECT member.username, realname, address, member.email, remote, oidc_issuer, oidc_subject,
+            SELECT member.username, remote, oidc_issuer, oidc_subject,
                    details.legal_name AS verified_name, details.postal_address AS verified_address,
                    details.email AS verified_email,
                    (SELECT MIN(decided_at) FROM application
@@ -64,9 +65,7 @@ def _register():
         """)}
         periods = defaultdict(list)
         for row in db.execute("""
-            SELECT d.user, d.timestamp, d.date_reset, d.register_name,
-                   (SELECT realname FROM application WHERE username=d.user AND accepted=1
-                    ORDER BY id DESC LIMIT 1) AS application_name
+            SELECT d.user, d.timestamp, d.date_reset, d.register_name, d.legacy_name
             FROM dismembered AS d ORDER BY d.timestamp, d.id
         """):
             periods[row['user']].append(row)
@@ -80,7 +79,7 @@ def _register():
         history = periods[username]
         active = member is not None and not any(period['date_reset'] is None for period in history)
         issues = []
-        name = member['realname'] if member else ''
+        name = member['verified_name'] if member else ''
         classification = local_type = ''
         registration = member['registered'] if member else None
         invalid_registration = bool(registration and history and registration > history[0]['timestamp'] > 0)
@@ -109,7 +108,7 @@ def _register():
                 historical_issues.append('Cessation date unrecorded')
             if not period['register_name']:
                 historical_issues.append('Name at cessation unrecorded')
-            historical_name = period['register_name'] or name or period['application_name'] or ''
+            historical_name = period['register_name'] or name or period['legacy_name'] or ''
             if not historical_name.strip():
                 historical_issues.append('Missing legal name')
             if not _date(start):
@@ -145,15 +144,15 @@ def _register():
 
 def _personal_details(member, profile, issues):
     fields, current_details = {}, []
-    for field, saved, original in (
-        ('legal_name', 'verified_name', 'realname'),
-        ('postal_address', 'verified_address', 'address'),
-        ('email', 'verified_email', 'email'),
+    for field, saved in (
+        ('legal_name', 'verified_name'),
+        ('postal_address', 'verified_address'),
+        ('email', 'verified_email'),
     ):
         value = profile.get(field) if profile else None
         value = value.strip() if isinstance(value, str) else ''
         current_details.append(value)
-        fields[field] = value or (member[saved] or member[original] or '').strip()
+        fields[field] = value or (member[saved] or '').strip()
         if not value:
             issues.append(('Stored ' if fields[field] else 'Missing ') + field.replace('_', ' '))
     return fields, current_details
@@ -287,7 +286,7 @@ def _director_register():
         db.execute('BEGIN')
         captured_at = db.execute("SELECT unixepoch()").fetchone()[0]
         appointments = db.execute("""
-            SELECT a.*, member.username, member.realname, member.address, member.email,
+            SELECT a.*, member.username,
                    member.oidc_issuer, member.oidc_subject,
                    details.legal_name AS verified_name, details.postal_address AS verified_address,
                    details.email AS verified_email
@@ -299,7 +298,7 @@ def _director_register():
         for row in db.execute("SELECT * FROM treasurer_appointments ORDER BY appointed_on, id"):
             offices[row['director_appointment_id']].append(row)
         members = db.execute("""
-            SELECT id, username, realname FROM member
+            SELECT id, username FROM member
             WHERE NOT EXISTS (SELECT 1 FROM dismembered WHERE user=member.username AND date_reset IS NULL)
             ORDER BY username
         """).fetchall()
@@ -336,7 +335,7 @@ def _director_register():
             if any(details):
                 verified.append((appointment['username'], *details, captured_at, settings.OIDC_ISSUER, subject))
         else:
-            name = appointment['register_name'] or appointment['realname']
+            name = appointment['register_name'] or appointment['verified_name'] or ''
             fields = dict(legal_name=name, postal_address='', email='')
             if not name:
                 issues.append('Missing legal name')

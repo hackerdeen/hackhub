@@ -65,7 +65,7 @@ def end_directorship(db, member_id, effective, actor, recorded_at):
     """, (effective, actor, recorded_at, director['id']))
     db.execute("""
         UPDATE director_appointments SET ceased_on=?, ceased_by=?, cessation_recorded_at=?, register_name=(
-            SELECT COALESCE(NULLIF(details.legal_name, ''), NULLIF(member.realname, ''))
+            SELECT NULLIF(details.legal_name, '')
             FROM member LEFT JOIN member_register_details AS details USING (username)
             WHERE member.id=director_appointments.member_id
         ) WHERE id=?

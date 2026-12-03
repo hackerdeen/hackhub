@@ -131,23 +131,90 @@ sessions acquire director access on their next sign-in.
 MQTT uses the `cmd` topic. Use rotated credentials and verified TLS. Missing credentials do not disable all integration routes; isolate test deployments accordingly.
 The web status form and shared-secret status API use the local opening and closing message lists.
 
-## Database and state
+## Production database cutover
 
-Restore a consistent SQLite backup with Apache stopped; account for any WAL or rollback journal when recovering raw files. Do not overwrite an existing database without a backup.
-
-```sh
-sudo install -o hackhub -g hackhub -m 600 /path/to/hackhub.db /home/hackhub/hackhub.db
-sudo -u hackhub sqlite3 -readonly /home/hackhub/hackhub.db 'PRAGMA integrity_check;'
-sudo -u hackhub sh -c 'umask 077; cp -n msgs.txt /home/hackhub/msgs.txt'
-```
-
-For a **new database only**, with `SQLITE_DB` pointing to a nonexistent file:
+Work on the development VM with a protected, consistent SQLite backup. Stop
+writers or use SQLite's backup facility so committed changes in a WAL are
+included. Keep the original backup off the production server. The migration
+opens its source read-only, uses the cleaned schema and copies explicit fields.
+It has no application or Keycloak setup dependency and sends no mail.
 
 ```sh
-sudo -u hackhub .venv/bin/python -c 'from hackhub import init_db, new_status; init_db(); new_status(0, "Space closed", "hackhub")'
+python3 -B migrate_database.py /path/to/source.sqlite --dry-run
+python3 -B migrate_database.py /path/to/source.sqlite /path/to/clean.sqlite
 ```
 
-Never initialise a restored database.
+A dry run exercises copying and validation in memory. Exit code 2 means the
+report has unresolved records and no destination was installed. Review the
+counts against the protected source, existing company records and Keycloak.
+Check admission dates, cessation names and dates, missing statutory contacts,
+unlinked active accounts, incomplete applications, orphan payments, and formal
+office appointments. Use actual admission records for registration dates.
+Legacy application receipt dates, payments and Keycloak creation dates do not
+establish admission. Former members do not need a Keycloak account. Legacy
+treasurer and balance rows remain available for reconciliation as archives.
+
+After review, `--allow-unresolved` can produce a staging copy with acknowledged
+gaps for reconciliation. It cannot override schema or integrity failures.
+Correct the source records in a separate controlled working copy where possible,
+rerun the migration with a new destination filename, and review the report
+before installing it in production. The tool never overwrites a destination.
+
+Transfer only the approved clean file to the new server. Install it with mode
+0600 under the HackHub service account and point `SQLITE_DB` at it. Validate the
+file before enabling Apache and the application-email timer.
+
+```sh
+sudo -u hackhub sqlite3 -readonly /home/hackhub/hackhub.db 'PRAGMA integrity_check; PRAGMA foreign_key_check;'
+```
+
+Expect `ok` followed by no foreign-key violations. On staging, check the
+application queue, director authorisation, registers, payment history, and
+door audit pages. Confirm that old magic links are invalid and that members can
+generate new ones. Check the operational settings in `local_settings.py`
+separately, including the intended Keycloak realm, group IDs and service account.
+Copy `msgs.txt` separately for scheduled closing messages.
+
+For a **new empty installation only**, use `init_db()` and then seed the initial
+status with `new_status(0, "Space closed", "hackhub")`. The clean cutover tool
+replaces the old incremental migration path for production. Run the older
+migration snippets below only when maintaining a database on its corresponding
+older application release.
+
+### Data inventory
+
+| SQLite table | Retained data and purpose |
+|---|---|
+| `member` | Permanent internal ID and username, OIDC issuer and subject, keyholder flag and local remote classification used for legal records and group sync. |
+| `application` | Applicant username and OIDC identity, receipt time, eligibility declarations, requested classification, decision/actors, internal decision note and notification tracking. |
+| `membership_sync` | Member username, sync revision/state and director revocation controls. Migration excludes stale error text. |
+| `dismembered` | Historic cessation and reinstatement dates, reasons, actors and names. A recovered legacy name is separate from a confirmed name at cessation. |
+| `director_appointments`, `treasurer_appointments` | Formal office periods, member/appointment IDs, recording actors and dates, historical director name where available. |
+| `member_register_details` | Legal name and active-member contact details as the statutory fallback. Cessation clears contact details here. Legacy fallback values remain unverified until refreshed. |
+| `member_register_snapshots` | Protected historical register exports, timestamp and capturing actor. Existing archival snapshots are preserved. |
+| `payment` | Monthly subscriptions recorded for each member, including historic payment rows and recording actor. |
+| `balance`, `treasurer` | Legacy financial and office rows held for review. Current office appointments come from the formal registers. |
+| `events` | Operational history and door audit event IDs, actors, timestamps and types. The migration copies known credential-free door outcomes and flags other non-empty legacy detail for offline review. |
+| `status` | Space state, message, timestamp and actor history. |
+| `url_codes` | Newly generated magic links only. The new database starts with this table empty. |
+| `application_email_outbox` | Application ID, event type, attempt counts and audit timestamps. Prior queued/failed jobs are expired on import, and optional message text and error payloads are omitted. |
+| `sqlite_sequence` | SQLite high-water marks for permanent IDs. |
+
+Keycloak supplies live profile information, standing-order references, roles,
+and current notification recipients. Company Records retains statutory
+fallback details independently and refreshes them when an authorised director
+views the register. Admission stores personal details only in that register.
+Reinstatement refreshes the fallback when a complete Keycloak profile is available.
+Historical application addresses, email addresses and nicknames, local social
+handles and administrator flags, SMS and magic-link credentials, and legacy
+email preferences are excluded from the import.
+
+Decide retention for legacy backups, protected register snapshots, old audit
+details, application notes and the two legacy archive tables before disposing of
+source records. Existing snapshots can include contact details captured when a
+person was active. Review free-text history and archive contents under restricted
+access, including statutory and financial retention requirements, before any
+separate redaction or deletion.
 
 ## Company Records
 

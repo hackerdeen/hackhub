@@ -19,8 +19,16 @@
 <h3>{{ title }} ({{ members|length }})</h3>
 {% for member in members %}
 <section>
-<h4>{{ member.realname }} ({{ member.username }})</h4>
-<p>{{ member.email }} · <a href="{{ url_for('admin_requiredpayment_hist', u=member.username) }}">Payment history</a></p>
+<h4>{{ member.legal_name or member.username }}{% if member.legal_name %} ({{ member.username }}){% endif %}</h4>
+<p><a href="{{ url_for('admin_requiredpayment_hist', u=member.username) }}">Payment history</a></p>
+{% if action == 'terminate' %}
+<form action="/hub/admin/keyholder" method="post">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="username" value="{{ member.username }}">
+    <input type="hidden" name="key" value="{{ 0 if member.key else 1 }}">
+    <button type="submit">{{ 'Remove keyholder status' if member.key else 'Mark as keyholder' }}</button>
+</form>
+{% endif %}
 {% if member.sync_status == 'synced' %}
 <p>Keycloak synchronised.</p>
 {% elif member.sync_status and (action == 'reinstate' or member.revoke_director) %}
@@ -59,12 +67,4 @@
 {% endfor %}
 {% endfor %}
 
-<details>
-<summary>Active member export</summary>
-<pre>[
-  {% for member in active %}
-  {'username':"{{ member.username }}", 'name':"{{ member.realname }}", 'email':"{{ member.email }}" },
-  {% endfor %}
-]</pre>
-</details>
 {% endblock %}

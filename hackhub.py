@@ -14,6 +14,7 @@ def get_db():
     database = SQLITE_DB
     db = sqlite3.connect(database)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA secure_delete=ON")
     return db
 
 @contextmanager
@@ -63,7 +64,7 @@ def migrate_membership_applications():
         sequence = db.execute("SELECT seq FROM sqlite_sequence WHERE name='application'").fetchone()
         db.execute("ALTER TABLE application RENAME TO old_application")
         db.execute(create_table)
-        fields = ["id", "accepted", "username", "realname", "nickname", "email", "address",
+        fields = ["id", "accepted", "username",
                   "received", "ignored", "ignored_by"]
         fields += [name for name in ("oidc_issuer", "oidc_subject") if name in columns]
         fields = ", ".join(fields)

@@ -9,15 +9,7 @@ drop table if exists member;
 create table member (
   id integer primary key autoincrement,
   username text not null unique,
-  realname text not null,
-  nickname text not null,
-  email text not null,
-  irc text,
-  twitter text,
-  github text,
-  address text not null,
   key integer not null,
-  adm integer not null,
   remote integer not null,
   oidc_issuer text,
   oidc_subject text
@@ -97,10 +89,10 @@ CREATE TABLE treasurer (
        begin integer not null, -- UNIX timestamp
        end integer -- UNIX timestamp
 );
--- Tom 18th Feb 2014 -> AGM?? or maybe now
--- Ed -  well not yet. Might have to make treasurer functions available to all admins
+-- Historical archive only. Formal appointments use the appointment tables.
 
 
+-- Historical financial archive only.
 DROP TABLE IF EXISTS balance;
 CREATE TABLE balance (
        id integer primary key autoincrement,
@@ -119,7 +111,8 @@ CREATE TABLE dismembered (
        reason_reset text,
        terminated_by text,
        reinstated_by text,
-       register_name text
+       register_name text,
+       legacy_name text
 );
 
 CREATE TABLE member_register_details (
@@ -138,38 +131,12 @@ CREATE TABLE member_register_snapshots (
     register_type TEXT NOT NULL DEFAULT 'members'
 );
 
-DROP TABLE IF EXISTS door_codes;
-CREATE TABLE door_codes (
-       id integer primary key autoincrement,
-       user text not null,
-       code text not null,
-       created integer not null,
-       used integer
-);   
-
-DROP TABLE IF EXISTS email_events;
-CREATE TABLE email_events (
-       code text primary key,
-       description text,
-       def integer not null
-       );
-
-DROP TABLE IF EXISTS email_prefs;
-CREATE TABLE email_prefs (
-       user text not null,
-       code text not null,
-       pref integer not null
-       );
-
+DROP TABLE IF EXISTS application_email_outbox;
 DROP TABLE IF EXISTS application;
 CREATE TABLE application (
     id integer primary key autoincrement,
     accepted integer not null default 0,
     username text not null,
-    realname text not null,
-    nickname text not null,
-    email text not null,
-    address text not null,
     received integer not null default 0,
     ignored integer not null default 0,
     ignored_by text,

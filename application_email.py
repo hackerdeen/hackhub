@@ -77,7 +77,7 @@ def render_email(kind, **context):
 
 
 def prepare_email(application, kind, director_message=None, profile=None, *, preview=False):
-    if (kind != 'received' and profile is None and application['oidc_issuer'] == settings.OIDC_ISSUER
+    if (profile is None and application['oidc_issuer'] == settings.OIDC_ISSUER
             and application['oidc_subject']):
         profile = user_profile(application['oidc_subject'])
     if not profile and not preview:
@@ -198,11 +198,7 @@ def attempt_delivery(application_id, kind, clock):
             WHERE application_id=? AND kind=? RETURNING *
         """, (clock(), *key)).fetchone()
     try:
-        profile = None
-        if kind == 'received':
-            # Use the submitted name in the director notice, without copying it into the outbox.
-            profile = {'legal_name': application['realname'], 'username': application['username']}
-        recipient, subject, body = prepare_email(application, kind, job['director_message'], profile)
+        recipient, subject, body = prepare_email(application, kind, job['director_message'])
         domain = Address(addr_spec=settings.SMTP_FROM_ADDRESS).domain
         send_email(recipient, subject, body, f'<hackhub-application-{application_id}-{kind}@{domain}>')
     except (NotificationError, OSError, smtplib.SMTPException, ValueError) as failure:

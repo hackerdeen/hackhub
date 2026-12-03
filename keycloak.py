@@ -177,16 +177,6 @@ def membership_classification(roles):
     return None
 
 
-def user_classification(subject):
-    client_uuid = settings.KEYCLOAK_OIDC_CLIENT_UUID
-    if not client_uuid or client_uuid in ('.', '..'):
-        return None
-    roles = _user_data(subject, f'/role-mappings/clients/{quote(client_uuid, safe="")}/composite')
-    if not _valid_roles(roles, client_uuid):
-        return None
-    return membership_classification({role['name'] for role in roles})
-
-
 def user_profile(subject):
     """Read a user by Keycloak ID. Return None when the profile is unavailable."""
     return _profile(_user_data(subject), subject)

@@ -16,17 +16,14 @@
 <p>The following {{ members|length }} members currently exist:</p>
 <table>
 <tr><th>Username</th>
-    <th>Real Name</th>
   <th>Paid</th>
   <th>Last month</th>
-    <th>Edit</th>
     <th>Payment History</th>
     <th>Payment for other time</th>
 </tr>
 {% for member in members %}
 <tr>
-	<td>{{ member.profile.username }}</td>
-	<td>{{ member.profile.realname }}</td>
+	<td>{{ member.username }}</td>
 	<td>
 		{% if member.is_paid() %}
 		Paid. 
@@ -50,9 +47,6 @@
 		  <input type="submit" value="Mark last month Paid" class="submit"/>
 		</form>
 		{% endif %}
-	</td>
-	<td>
-		<a href="/hub/admin/profile?u={{ member.username }}">Edit</a>
 	</td>
 	<td>
 		<a href="/hub/admin/payment_hist?u={{ member.username }}">Payment History</a>

@@ -32,7 +32,7 @@
     <label>Member
         <select name="member_id" required>
             <option value="">Select an active member</option>
-            {% for member in members %}<option value="{{ member.id }}">{{ member.realname }} ({{ member.username }})</option>{% endfor %}
+            {% for member in members %}<option value="{{ member.id }}">{{ member.username }}</option>{% endfor %}
         </select>
     </label>
     <label>Change

@@ -14,7 +14,6 @@
 <p>Your personal details are currently unavailable.</p>
 {% endif %}
 <p><a href="{{ account_url }}">Edit Your Profile</a></p>
-<p><a href="/hub/profile/emails">Email preferences</a></p>
 <p class="info">You are{% if not member.is_keyholder() %} <b>not</b>{% endif %} a keyholder.</p>
 {% if is_director() %}<p class="info">You have director access.</p>{% endif %}
 {% if classification %}

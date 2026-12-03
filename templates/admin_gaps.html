@@ -7,7 +7,7 @@
 <tr><th>Username</th><th>Gaps</th></tr>
 {% for member, gap in gaps.items() %}
 <tr>
-	<td><a href="/hub/admin/profile?u={{ member }}">{{ member }}</a></td>
+	<td><a href="{{ url_for('admin_requiredpayment_hist', u=member) }}">{{ member }}</a></td>
 	<td>{{ gap|join(', ') }}</td>
 </tr>
 {% endfor %}

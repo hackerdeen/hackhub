@@ -4,7 +4,7 @@ from contextlib import closing
 from hackhub import app, get_db, write_transaction
 from member import Member, all_member, active_members, change_membership, is_active_member
 from membership_sync import ACCEPTED_APPLICATION_MATCH, queue_membership_sync, run_membership_sync
-from keycloak import complete_application_profile, user_classification, user_profile
+from keycloak import complete_application_profile, user_profile
 from status import Status, new_status
 import settings
 import datetime, time
@@ -102,28 +102,18 @@ def admin_bank_payment():
 
     
     
-@app.route('/hub/admin/profile', methods=['GET', 'POST'])
+@app.route('/hub/admin/keyholder', methods=['POST'])
 @admin_required
-def admin_profile():
-    if request.method == 'GET':
-        username = request.args['u']
-        with closing(get_db()) as db:
-            identity = db.execute("SELECT oidc_issuer, oidc_subject FROM member WHERE username=?",
-                                  (username,)).fetchone()
-        classification = None
-        if identity and identity['oidc_issuer'] == settings.OIDC_ISSUER and identity['oidc_subject']:
-            classification = user_classification(identity['oidc_subject'])
-        return render_template('admin_profile_edit.html', profile=Member(username).get_profile(),
-                               classification=classification)
-    elif request.method == 'POST':
-        updatable = ['realname', 'nickname', 'email', 'twitter', 'irc', 'github', 'address', 'key']
-        update = {}
-        for x in request.form:
-            if x in updatable:
-                update[x] = None if request.form[x] == 'None' else request.form[x]
-        m = Member(request.form['username'])
-        m.update_profile(update)
-        return redirect('/hub/admin')
+def admin_keyholder():
+    username = request.form.get('username')
+    value = request.form.get('key')
+    if value not in ('0', '1'):
+        abort(400)
+    with write_transaction() as db:
+        if not db.execute("UPDATE member SET key=? WHERE username=?", (int(value), username)).rowcount:
+            abort(404)
+    return redirect('/hub/admin/members', code=303)
+
 
 @app.route('/hub/admin/payment_hist')
 @admin_required
@@ -259,18 +249,20 @@ def admin_applications():
             username = profile['username'].strip()
             legal_name = profile['legal_name'].strip()
             created = db.execute("""
-                INSERT INTO member (username, realname, nickname, email, address, oidc_issuer,
-                                    oidc_subject, key, adm, remote)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                INSERT INTO member (username, oidc_issuer, oidc_subject, key, remote)
+                VALUES (?, ?, ?, 0, ?)
                 ON CONFLICT DO NOTHING
-            """, (username, legal_name, username, profile['email'].strip(), profile['postal_address'].strip(),
-                  row['oidc_issuer'], row['oidc_subject'], row['membership_type'] == 'remote')).rowcount
+            """, (username, row['oidc_issuer'], row['oidc_subject'], row['membership_type'] == 'remote')).rowcount
             if not created:
                 abort(409, 'The username or Keycloak account is already associated with a member.')
             db.execute("""
                 UPDATE application SET accepted=1, decided_at=unixepoch(), decided_by=? WHERE id=?
             """, (actor, application_id))
 
+            db.execute("""
+                INSERT INTO member_register_details (username, legal_name, postal_address, email, verified_at)
+                VALUES (?, ?, ?, ?, unixepoch())
+            """, (username, legal_name, profile['postal_address'].strip(), profile['email'].strip()))
             queue_membership_sync(db, username)
             queue_email(db, application_id, 'accepted')
 
@@ -328,7 +320,7 @@ def admin_behind():
         except Exception as e:
             year, month = None, None
             errors += str(e) + "\n"
-        behind.append((m.username, m.profile["realname"], m.profile["email"], year, month))
+        behind.append((m.username, year, month))
     return render_template('admin_behind.html', behind=behind, errors=errors)
 
 
@@ -355,9 +347,10 @@ def member_list():
         for row in db.execute("SELECT * FROM dismembered ORDER BY timestamp DESC, id DESC"):
             history[row['user']].append(row)
         members = db.execute("""
-            SELECT member.username, realname, email, status AS sync_status, error AS sync_error,
+            SELECT member.username, member.key, details.legal_name, status AS sync_status, error AS sync_error,
                    revoke_director
-            FROM member LEFT JOIN membership_sync USING (username) ORDER BY member.username
+            FROM member LEFT JOIN membership_sync USING (username)
+            LEFT JOIN member_register_details AS details USING (username) ORDER BY member.username
         """).fetchall()
         unmatched = db.execute(f"""
             SELECT id, username FROM application WHERE accepted=1 AND NOT EXISTS (
@@ -382,12 +375,29 @@ def update_membership(action):
     reason = request.form.get('reason', '').strip()
     if not username or (action != 'sync' and not reason):
         abort(400, 'A member and a reason are required for membership changes.')
+    profile = identity = None
+    if action == 'reinstate':
+        with closing(get_db()) as db:
+            identity = db.execute("SELECT oidc_issuer, oidc_subject FROM member WHERE username=?",
+                                  (username,)).fetchone()
+        if identity and identity['oidc_issuer'] == settings.OIDC_ISSUER and identity['oidc_subject']:
+            profile = user_profile(identity['oidc_subject'])
+
     with write_transaction() as db:
         if db.execute("SELECT 1 FROM member WHERE username=?", (username,)).fetchone() is None:
             abort(404)
         if action != 'sync' and not change_membership(db, username, action == 'reinstate', reason,
                                                        session['username']):
             abort(409, 'Membership has already changed.')
+        if complete_application_profile(profile):
+            db.execute("""
+                INSERT INTO member_register_details (username, legal_name, postal_address, email, verified_at)
+                SELECT username, ?, ?, ?, unixepoch() FROM member
+                WHERE username=? AND oidc_issuer=? AND oidc_subject=?
+                ON CONFLICT(username) DO UPDATE SET legal_name=excluded.legal_name,
+                    postal_address=excluded.postal_address, email=excluded.email, verified_at=excluded.verified_at
+            """, (profile['legal_name'].strip(), profile['postal_address'].strip(), profile['email'].strip(),
+                  username, identity['oidc_issuer'], identity['oidc_subject']))
         active = is_active_member(db, username)
         queue_membership_sync(db, username, revoke_director=action != 'sync' or not active)
 

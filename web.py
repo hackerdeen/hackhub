@@ -139,7 +139,7 @@ def spaceapi_json():
 @login_required
 def hub_home():
     m = Member(session['username'])  
-    return render_template('home.html', profile=m.get_profile(), 
+    return render_template('home.html',
                            status=Status().status, paid=m.is_paid(), 
                            username=session['username'], payment_history=m.payment_history())
 
@@ -271,13 +271,12 @@ def hub_apply_for_membership():
             WHERE oidc_issuer=? AND oidc_subject=? AND accepted=0 AND ignored=0 AND membership_type IS NULL
         """, identity)
         inserted = db.execute("""
-            INSERT INTO application (username, realname, nickname, email, address, received,
+            INSERT INTO application (username, received,
                 oidc_issuer, oidc_subject, membership_type, adult_confirmed, distance_confirmed, articles_agreed)
-            VALUES (?, ?, '', ?, ?, unixepoch(), ?, ?, ?, ?, ?, ?)
+            VALUES (?, unixepoch(), ?, ?, ?, ?, ?, ?)
             ON CONFLICT (oidc_issuer, oidc_subject) WHERE accepted=0 AND ignored=0 DO NOTHING
             RETURNING id
-        """, (username, profile['legal_name'].strip(), profile['email'].strip(), profile['postal_address'].strip(),
-              *identity, membership_type, adult, distance, agreed)).fetchone()
+        """, (username, *identity, membership_type, adult, distance, agreed)).fetchone()
         if inserted:
             queue_email(db, inserted[0], 'received')
     return redirect('/hub/apply-for-membership', code=303)
@@ -298,28 +297,6 @@ def hub_profile():
     )
 
 
-@app.route('/hub/profile/emails')
-@login_required
-def profile_emails():
-    m = Member(session['username'])
-    uprefs = m.get_email_prefs()
-    db = get_db()
-    cur = db.cursor()
-    cur.execute("SELECT code, description FROM email_events")
-    events = cur.fetchall()
-    return render_template("email_prefs.html", uprefs=uprefs, events=events)
-
-@app.route('/hub/profile/email_toggle/<event>')
-@login_required
-def profile_email_toggle(event):
-    m = Member(session['username'])
-    if m.get_email_prefs()[event]:
-        m.set_email_pref(event, 0)
-    else:
-        m.set_email_pref(event, 1)
-    return redirect('/hub/profile/emails')
-        
-               
 @app.route('/hub/payments')
 @login_required
 def hub_payments():
