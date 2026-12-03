@@ -11,6 +11,7 @@ import re
 import runpy
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -143,11 +144,130 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.assertIn('Commence hacking', response.text)
         self.assertIn('Cease hacking', response.text)
         self.assertNotIn('/api/wisdom', response.text)
-        response = self.client.post(path, data={'state': '1', 'message': 'Commence hacking'})
+        response = self.client.post(path, data={'state': '0', 'message': 'Cease hacking'})
         self.assertEqual(response.status_code, 302)
         current = self.client.get('/api/status/current').json['result']
-        self.assertTrue(current['open'])
-        self.assertEqual(current['message'], 'Commence hacking')
+        self.assertFalse(current['open'])
+        self.assertEqual(current['message'], 'Cease hacking')
+
+    def test_mqtt_space_status_commands(self):
+        import status_mqtt as bridge
+
+        topic = '57north/space/status/set'
+        for payload, retained, destination in (
+            (b'closed', True, topic), (b'toggle', False, topic),
+            (b'Closed', False, topic), (b'\xff', False, topic),
+            (b'closed', False, 'other/topic'), (b'open', False, topic),
+            (b'closed', False, topic), (b'closed', False, topic),
+        ):
+            bridge.on_command(None, None, SimpleNamespace(topic=destination, payload=payload, retain=retained))
+        current = self.client.get('/api/status/current').json['result']
+        self.assertFalse(current['open'])
+        self.assertEqual(current['trigger_person'], 'mqtt-space-status')
+        self.assertIn(current['message'], self.hub.close_msgs)
+        self.assertEqual(len(self.client.get('/api/statuses/0').json['result']), 2)
+        self.assertEqual(self.client.get('/api/status/synthetic-token/close').json['msg'], 'Already closed')
+        self.sign_in()
+        self.client.post('/hub/status/update', data={'state': '0', 'message': 'Duplicate web close'})
+        self.assertEqual(len(self.client.get('/api/statuses/0').json['result']), 2)
+        self.assertEqual(self.client.get('/api/status/1').json['result']['message'], 'Synthetic open')
+        self.assertFalse(self.client.get('/spaceapi').json['state']['open'])
+
+    def test_mqtt_space_status_reconnect_and_local_changes(self):
+        import status_mqtt as bridge
+
+        reason = SimpleNamespace(is_failure=False)
+        state_topic = '57north/space/status/state'
+        availability_topic = '57north/space/status/availability'
+
+        def simulate_connection(stop, steps, failure=False):
+            client = Mock()
+            client.connect.return_value = bridge.mqtt.MQTT_ERR_SUCCESS
+            client.subscribe.return_value = (bridge.mqtt.MQTT_ERR_SUCCESS, 1)
+            pending = []
+            published = []
+
+            def publish(topic, payload, *, qos, retain):
+                self.assertEqual((qos, retain), (1, True))
+                published.append((topic, payload))
+                pending.append(len(published))
+                return SimpleNamespace(rc=bridge.mqtt.MQTT_ERR_SUCCESS, mid=pending[0])
+
+            def network_loop(timeout):
+                if not client.subscribe.called:
+                    client.on_connect(client, None, None, reason, None)
+                    client.on_subscribe(client, None, 1, [reason], None)
+                elif pending:
+                    client.on_publish(client, None, pending.pop(), reason, None)
+                else:
+                    return next(steps)()
+                return bridge.mqtt.MQTT_ERR_SUCCESS
+
+            client.publish.side_effect = publish
+            client.loop.side_effect = network_loop
+            if failure:
+                with self.assertRaises(ConnectionError):
+                    bridge.run_connection(client, stop)
+                self.assertEqual(client.disconnect.call_args.kwargs['reasoncode'].value, 4)
+            else:
+                bridge.run_connection(client, stop)
+                client.disconnect.assert_called_once_with(reasoncode=None)
+            topic, = client.subscribe.call_args.args
+            options = client.subscribe.call_args.kwargs['options']
+            self.assertEqual(topic, '57north/space/status/set')
+            self.assertTrue(options.retainAsPublished)
+            self.assertEqual(options.retainHandling, 2)
+            self.assertTrue(client.connect.call_args.kwargs['clean_start'])
+            return published
+
+        self.sign_in()
+
+        def web_close():
+            response = self.client.post('/hub/status/update', data={'state': '0', 'message': 'Web close'})
+            self.assertEqual(response.status_code, 302)
+            # Both transitions happen before the bridge's next SQLite read.
+            self.assertEqual(self.client.get('/api/status/synthetic-token/open').status_code, 200)
+            return bridge.mqtt.MQTT_ERR_SUCCESS
+
+        first = simulate_connection(Event(), iter([web_close, lambda: bridge.mqtt.MQTT_ERR_CONN_LOST]), failure=True)
+        self.assertEqual(first, [(state_topic, 'open'), (availability_topic, 'online'),
+                                 (state_topic, 'closed'), (state_topic, 'open')])
+        self.assertEqual(self.client.get('/api/status/synthetic-token/close').status_code, 200)
+        self.assertFalse(self.client.get('/api/status/current').json['result']['open'])
+
+        stop = Event()
+
+        def mqtt_open():
+            bridge.on_command(None, None, SimpleNamespace(topic='57north/space/status/set',
+                                                         payload=b'open', retain=False))
+            return bridge.mqtt.MQTT_ERR_SUCCESS
+
+        def shutdown():
+            stop.set()
+            return bridge.mqtt.MQTT_ERR_SUCCESS
+
+        second = simulate_connection(stop, iter([mqtt_open, shutdown]))
+        self.assertEqual(second, [(state_topic, 'closed'), (availability_topic, 'online'),
+                                  (state_topic, 'open'), (availability_topic, 'offline')])
+        self.assertEqual(len(self.client.get('/api/statuses/0').json['result']), 5)
+
+    def test_mqtt_space_status_configuration(self):
+        import status_mqtt as bridge
+
+        with patch.object(bridge.mqtt, 'Client') as client:
+            bridge.main()
+            client.assert_not_called()
+            with patch.multiple(bridge.settings, SPACE_STATUS_MQTT_USERNAME='status-user',
+                                SPACE_STATUS_MQTT_PASSWORD='fixture-secret',
+                                SPACE_STATUS_MQTT_CA_FILE='/some/ca.pem',
+                                SPACE_STATUS_MQTT_AVAILABILITY_TOPIC='fixture/availability'):
+                result = bridge.make_client()
+            client.assert_called_once_with(bridge.mqtt.CallbackAPIVersion.VERSION2,
+                                           client_id='hackhub-space-status', protocol=bridge.mqtt.MQTTv5)
+            result.username_pw_set.assert_called_once_with('status-user', 'fixture-secret')
+            result.tls_set.assert_called_once_with(ca_certs='/some/ca.pem')
+            result.tls_insecure_set.assert_not_called()
+            result.will_set.assert_called_once_with('fixture/availability', 'offline', qos=1, retain=True)
 
     def test_obsolete_integrations_are_unavailable(self):
         self.sign_in(director=True)

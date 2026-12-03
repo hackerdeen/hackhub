@@ -5,7 +5,6 @@ from hackhub import app, get_db, write_transaction
 from member import Member, all_member, active_members, change_membership, is_active_member
 from membership_sync import ACCEPTED_APPLICATION_MATCH, queue_membership_sync, run_membership_sync
 from keycloak import complete_application_profile, user_classification, user_profile
-from status import Status, new_status
 import settings
 import datetime, time
 from decorators import admin_required, admin_csrf_token, has_member_session

@@ -124,12 +124,50 @@ sessions acquire director access on their next sign-in.
 
 | Integration | Settings |
 |---|---|
-| MQTT (v5, TLS) | `MQTT_BROKER`, `MQTT_BROKER_PORT` (int), `MQTT_BROKER_USER`, `MQTT_BROKER_PW` |
+| Door MQTT (v5, TLS) | `MQTT_BROKER`, `MQTT_BROKER_PORT` (int), `MQTT_BROKER_USER`, `MQTT_BROKER_PW` |
 | Outside door code | `DOOR_CODE` |
-| Status API | `status_api_secrets` (dict of lowercase tokens to actor names) |
+| Deprecated HTTP status API | `status_api_secrets` (dict of lowercase tokens to actor names) |
 
-MQTT uses the `cmd` topic. Use rotated credentials and verified TLS. Missing credentials do not disable all integration routes; isolate test deployments accordingly.
+Door MQTT uses the `cmd` topic. Use rotated credentials and verified TLS. Missing credentials do not disable all integration routes; isolate test deployments accordingly.
 The web status form and shared-secret status API use the local opening and closing message lists.
+
+## MQTT space status
+
+HackHub keeps the authoritative state and history in SQLite. To enable the
+standalone bridge, set `SPACE_STATUS_MQTT_ENABLED = True` and configure the broker
+in `local_settings.py` using the example settings. The service uses MQTT v5 over
+verified TLS, with system CA trust by default. Configure a different CA file if
+needed. Use a separate broker account and unique client ID for this service.
+Grant the service subscription access to the command topic and publishing access
+to the state and availability topics. Limit command publishing to trusted devices.
+
+| Default topic | Payload | Retained |
+|---|---|---|
+| `57north/space/status/set` | `open` or `closed` | No |
+| `57north/space/status/state` | `open` or `closed` | Yes |
+| `57north/space/status/availability` | `online` or `offline` | Yes |
+
+Use the exact lowercase payloads and publish commands with QoS 1. The bridge
+ignores retained or invalid commands. A repeated request leaves history
+unchanged. Consumers should use the retained state as confirmation and consult
+availability before relying on it. The broker publishes `offline` via the
+service's last will after a connection loss.
+
+The bridge checks SQLite about once a second and publishes committed changes
+in order while connected. At startup and after reconnecting, the bridge publishes
+the current database state before announcing `online`. Web and scheduled updates
+continue during a broker outage. Commands sent while the service is offline
+are not queued for delivery. The shared-secret HTTP endpoint remains available
+during the transition and is deprecated for new clients.
+
+Install the example unit after setting its paths and user for your deployment.
+Run one instance per HackHub database and topic set.
+
+```sh
+sudo install -m 644 systemd/hackhub-space-status.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hackhub-space-status.service
+```
 
 ## Database and state
 

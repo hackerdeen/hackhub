@@ -3,7 +3,18 @@ SQLITE_DB = "/home/hackhub/hackhub.db"
 
 
 DOOR_CODE = None
-status_api_secrets = {}
+status_api_secrets = {}  # Deprecated shared-secret HTTP status API.
+SPACE_STATUS_MQTT_ENABLED = False
+SPACE_STATUS_MQTT_HOST = ""
+SPACE_STATUS_MQTT_PORT = 8883
+SPACE_STATUS_MQTT_USERNAME = ""
+SPACE_STATUS_MQTT_PASSWORD = ""
+SPACE_STATUS_MQTT_CA_FILE = None  # Use system trust when unset.
+SPACE_STATUS_MQTT_CLIENT_ID = "hackhub-space-status"
+SPACE_STATUS_MQTT_ACTOR = "mqtt-space-status"
+SPACE_STATUS_MQTT_SET_TOPIC = "57north/space/status/set"
+SPACE_STATUS_MQTT_STATE_TOPIC = "57north/space/status/state"
+SPACE_STATUS_MQTT_AVAILABILITY_TOPIC = "57north/space/status/availability"
 MESSAGES_FILE = "msgs.txt"
 KEYCLOAK_OIDC_CLIENT_UUID = ""
 KEYCLOAK_MEMBERS_GROUP_UUID = ""

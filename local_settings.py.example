@@ -13,3 +13,16 @@ KEYCLOAK_DIRECTORS_GROUP_UUID = ""
 KEYCLOAK_TREASURER_GROUP_UUID = "" # Treasurer subgroup of Directors
 MONTHLY_SUBSCRIPTION_RATES = {"standard": "20.00", "remote": "2.50"} # GBP per month
 MEMBERSHIP_ARTICLES_URL = "https://57north.org.uk/about" # Published Articles of Association
+
+# Optional standalone MQTT space status service (separate from door MQTT).
+SPACE_STATUS_MQTT_ENABLED = False
+SPACE_STATUS_MQTT_HOST = ""
+SPACE_STATUS_MQTT_PORT = 8883
+SPACE_STATUS_MQTT_USERNAME = ""
+SPACE_STATUS_MQTT_PASSWORD = ""
+SPACE_STATUS_MQTT_CA_FILE = None
+SPACE_STATUS_MQTT_CLIENT_ID = "hackhub-space-status"
+SPACE_STATUS_MQTT_ACTOR = "mqtt-space-status"
+SPACE_STATUS_MQTT_SET_TOPIC = "57north/space/status/set"
+SPACE_STATUS_MQTT_STATE_TOPIC = "57north/space/status/state"
+SPACE_STATUS_MQTT_AVAILABILITY_TOPIC = "57north/space/status/availability"

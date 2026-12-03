@@ -13,12 +13,8 @@ def next_message():
 
 
 def close_space():
-    current = hackhub.Status()
-    print("Open condition:", current.status['open'])
-    if current.status['open']:
-        print("Updating status...")
-        hackhub.new_status(0, next_message(), 'hackhub')
-        print("Done.")
+    _, message = hackhub.new_status(0, next_message, 'hackhub')
+    print("Closed the space." if message is not None else "Space already closed.")
 
 
 if __name__ == "__main__":

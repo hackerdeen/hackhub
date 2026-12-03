@@ -1,0 +1,15 @@
+[Unit]
+Description=HackHub MQTT space status
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=hackhub
+Group=hackhub
+WorkingDirectory=/opt/hackhub/development
+ExecStart=/opt/hackhub/development/.venv/bin/python -B /opt/hackhub/development/status_mqtt.py
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
