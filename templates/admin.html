@@ -3,6 +3,7 @@
 {% block content %}
 <h2>Admin Things</h2>
 <p><a href="/hub/admin/company-records">Company Records</a></p>
+<p><a href="/hub/admin/door-history">Door access history</a></p>
 {% if pending_revocations %}
 <p role="alert"><strong>Keycloak access revocation is incomplete for {{ pending_revocations }} membership(s).</strong>
 <a href="/hub/admin/members">Review and retry</a>.</p>

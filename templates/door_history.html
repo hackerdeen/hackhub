@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Door access history{% endblock %}
+{% block content %}
+<h2>Door access history</h2>
+<form method="get">
+  <label>Member username <input name="member" value="{{ member }}"></label>
+  <label>From (UTC) <input type="date" name="start" value="{{ start }}"></label>
+  <label>To (UTC) <input type="date" name="end" value="{{ end }}"></label>
+  <button type="submit">Filter</button>
+</form>
+{% if rows %}
+<table>
+  <thead><tr><th>Time (UTC)</th><th>Member</th><th>Event</th><th>Method</th><th>Outcome</th></tr></thead>
+  <tbody>
+  {% for timestamp, username, event_type, method, outcome in rows %}
+    <tr>
+      <td>{{ timestamp.strftime('%Y-%m-%d %H:%M:%S') if timestamp else 'Unknown' }}</td>
+      <td>{{ username }}</td><td>{{ event_type }}</td><td>{{ method }}</td><td>{{ outcome }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>No door events match these filters.</p>
+{% endif %}
+{% endblock %}

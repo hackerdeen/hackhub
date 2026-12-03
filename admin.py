@@ -1,4 +1,4 @@
-from flask import request, jsonify, Response, json, redirect, abort, render_template, session, flash
+from flask import request, jsonify, Response, json, redirect, abort, render_template, session, flash, make_response
 from collections import defaultdict
 from contextlib import closing
 from hackhub import app, get_db, write_transaction
@@ -10,6 +10,7 @@ import settings
 import datetime, time
 from decorators import admin_required, admin_csrf_token, has_member_session
 from find_gaps import find_gaps
+from event import door_events
 
 app.jinja_env.globals['admin_csrf_token'] = admin_csrf_token
 
@@ -28,6 +29,44 @@ def admin_home():
         """).fetchone()[0]
     return render_template('admin.html', members=[m for m in all_member() if m.is_active()],
                            last_month=last_month, pending_revocations=revocations)
+
+@app.route('/hub/admin/door-history')
+@admin_required
+def admin_door_history():
+    member = request.args.get('member', '').strip()
+    start = request.args.get('start', '')
+    end = request.args.get('end', '')
+    try:
+        start_day = datetime.date.fromisoformat(start) if start else None
+        end_day = datetime.date.fromisoformat(end) if end else None
+        if start_day and end_day and start_day > end_day:
+            abort(400)
+        utc = datetime.timezone.utc
+        start_timestamp = datetime.datetime.combine(start_day, datetime.time.min, utc).timestamp() if start_day else None
+        end_timestamp = datetime.datetime.combine(end_day, datetime.time.min, utc).timestamp() + 86400 if end_day else None
+    except ValueError:
+        abort(400)
+    methods = {'browser': 'Signed-in browser', 'magic_link': 'Personal link'}
+    outcomes = {
+        'controller_acknowledged': 'Controller acknowledged the command. Physical opening unconfirmed.',
+        'no_acknowledgement': 'No controller acknowledgement',
+        'controller_error': 'Controller communication error',
+        'csrf_rejected': 'Request verification failed',
+        'inactive_member': 'Inactive membership',
+    }
+    rows = []
+    for event in door_events(member or None, start_timestamp, end_timestamp):
+        method, _, outcome = (event['extra'] or '').partition(': ')
+        timestamp = event['timestamp']
+        rows.append((
+            datetime.datetime.fromtimestamp(timestamp, utc) if timestamp is not None else None,
+            event['name'], event['type'], methods.get(method, 'Unknown'),
+            outcomes.get(outcome, 'Unknown'),
+        ))
+    response = make_response(render_template('door_history.html', rows=rows, member=member, start=start, end=end))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
 
 @app.route('/hub/admin/payment', methods=['POST'])
 @admin_required

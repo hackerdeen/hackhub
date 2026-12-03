@@ -2,15 +2,10 @@
 {% block title %}Unlock{% endblock %}
 {% block content %}
 <h2>Unlock</h2>
-{% if msg %}
-<p>{{ msg }}</p>
-{% endif %}
-
 <form action="/hub/unlock_door_code" method="post">
-  <input type="hidden" name="code" id="code" value="{{ code }}" />
-  <input type="submit" class="submit" value="Unlock the door" />
+  <input type="hidden" name="code" value="{{ code }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit">Unlock the door</button>
 </form>
-
 <p>Please make sure the door is locked again when you're done.</p>
-
 {% endblock %}

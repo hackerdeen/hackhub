@@ -1,11 +1,12 @@
-from flask import request, jsonify, redirect, abort, render_template, session
+from flask import request, jsonify, redirect, abort, render_template, session, make_response
 from hackhub import app, spaceapi, get_db, write_transaction, DOOR_CODE
 from member import Member, is_active_member
 from keycloak import complete_application_profile, membership_classification, user_profile
 from status import Status, new_status
 from event import new_event, recent_events
+from unlock import unlock
 from bank import bank
-from door_code import add_url_code, user_url_code
+from door_code import change_url_code, user_url_code
 from decorators import login_required, is_director
 from authlib.common.urls import add_params_to_uri
 from authlib.integrations.flask_client import OAuth, OAuthError
@@ -24,7 +25,6 @@ from copy import deepcopy
 from secrets import compare_digest, token_urlsafe
 import datetime
 from time import time
-import urllib.parse
 
 app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE='Lax')
 app.jinja_env.globals['is_director'] = is_director
@@ -343,6 +343,25 @@ def hub_status_update():
         new_status(request.form['state'], request.form['message'], session['username'])
         return redirect('/hub/status')
 
+def door_csrf_token():
+    if 'door_csrf' not in session:
+        session['door_csrf'] = token_urlsafe(32)
+    return session['door_csrf']
+
+
+def valid_door_csrf():
+    expected = session.get('door_csrf')
+    supplied = request.form.get('csrf_token', '')
+    return bool(expected and compare_digest(supplied.encode(), expected.encode()))
+
+
+def door_page(template, status=200, **context):
+    response = make_response(render_template(template, **context), status)
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
+
+
 @app.route('/hub/door')
 @login_required
 def door():
@@ -350,66 +369,70 @@ def door():
     with closing(get_db()) as db:
         active = is_active_member(db, username)
         code = user_url_code(db, username) if active else ''
-    return render_template("unlock.html", code=code, door_code=DOOR_CODE, active=active)
+    return door_page('unlock.html', code=code, door_code=DOOR_CODE, active=active,
+                     csrf_token=door_csrf_token())
 
 
-from unlock import unlock
+def attempt_door_unlock(db, username, method):
+    if not valid_door_csrf():
+        outcome, message, status = 'csrf_rejected', 'Reload the unlock form and try again.', 403
+    elif not is_active_member(db, username):
+        outcome, message, status = 'inactive_member', 'Electronic door access requires active membership.', 403
+    else:
+        try:
+            acknowledged, _ = unlock(username)
+        except Exception:
+            outcome, message, status = 'controller_error', 'Could not communicate with the door controller.', 502
+        else:
+            if acknowledged:
+                outcome = 'controller_acknowledged'
+                message = 'The controller acknowledged the command. Physical opening is unconfirmed.'
+                status = 200
+            else:
+                outcome, message, status = 'no_acknowledgement', 'The controller did not acknowledge the command.', 504
+    event_type = 'door-unlock' if outcome == 'controller_acknowledged' else 'door-unlock-fail'
+    new_event(username, event_type, f'{method}: {outcome}', db=db)
+    return message, status
 
 
-@app.route('/hub/open_door')
+@app.route('/hub/open_door', methods=['POST'])
 @login_required
 def open_door():
-    username = session['username']
     with write_transaction() as db:
-        if not is_active_member(db, username):
-            return render_template("open_door.html", response="Electronic door access requires active membership."), 403
-        success, message = unlock(username)
-    if not success:
-        message = "Well that didn't work... " + message
-    return redirect('/hub/door/' + urllib.parse.quote_plus(message))
-
-
-@app.route('/hub/door/<msg>')
-def open_door_res(msg):
-    msg = urllib.parse.unquote_plus(msg)
-    return render_template("open_door.html", response=msg)
-
-def unlock_code(code):
-    with write_transaction() as db:
-        row = db.execute("SELECT username FROM url_codes WHERE code=?", (code,)).fetchone()
-        if row is None or not is_active_member(db, row['username']):
-            return False, False, "Code not found"
-        success, response = unlock(row['username'])
-        return True, success, response
+        message, status = attempt_door_unlock(db, session['username'], 'browser')
+    return door_page('open_door.html', status, response=message)
 
 
 @app.route('/hub/open_door_code/<code>')
 def open_door_code(code):
-    return render_template('unlock_code.html', msg=None, code=code) 
+    with closing(get_db()) as db:
+        row = db.execute("SELECT 1 FROM url_codes WHERE code=?", (code,)).fetchone()
+    if row is None:
+        return door_page('open_door.html', 404, response='Code not found.')
+    return door_page('unlock_code.html', code=code, csrf_token=door_csrf_token())
+
 
 @app.route('/hub/unlock_door_code', methods=['POST'])
-def unlcok_door_code():
-    code = request.form['code']
-    found, unlocked, msg = unlock_code(code)
-    if not (found and unlocked):
-        msg = "Well that didn't work... " + msg
-    return render_template('unlock_code.html', code=code, msg=msg)
+def unlock_door_code():
+    code = request.form.get('code', '')
+    with write_transaction() as db:
+        row = db.execute("SELECT username FROM url_codes WHERE code=?", (code,)).fetchone()
+        if row is None:
+            message, status = 'Code not found.', 404
+        else:
+            message, status = attempt_door_unlock(db, row['username'], 'magic_link')
+    return door_page('open_door.html', status, response=message)
 
 
-@app.route('/hub/open_door_code_json/<code>')
-def open_door_code_json(code):
-    found, unlocked, msg = unlock_code(code)
-    if found:
-        return jsonify({'unlocked':unlocked, 'message': msg})
-    else:
-        return abort(404)
-
-@app.route('/hub/gen_url_code')
+@app.route('/hub/gen_url_code', methods=['POST'], defaults={'regenerate': True})
+@app.route('/hub/revoke_url_code', methods=['POST'], defaults={'regenerate': False})
 @login_required
-def gen_url_code():
-    if not add_url_code(session['username']):
-        return render_template("open_door.html", response="Electronic door access requires active membership."), 403
-    return redirect('/hub/door')
+def manage_url_code(regenerate):
+    if not valid_door_csrf():
+        abort(403)
+    if not change_url_code(session['username'], regenerate=regenerate):
+        return door_page('open_door.html', 403, response='Electronic door access requires active membership.')
+    return redirect('/hub/door', code=303)
 
 @app.route('/hub/so_form')
 @login_required

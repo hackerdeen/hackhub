@@ -13,7 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from joserfc import jwt
@@ -850,23 +850,104 @@ class Python3CompatibilityTest(unittest.TestCase):
             with self.assertRaises(IntegrityError):
                 db.execute(new_application, (ISSUER,))
 
+    def door_form(self, client, path='/hub/door'):
+        response = client.get(path)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(response.headers['Referrer-Policy'], 'no-referrer')
+        return {'csrf_token': re.search(r'name="csrf_token" value="([^"]+)"', response.text)[1]}
+
     def test_door_routes_with_synthetic_codes(self):
-        self.sign_in()
-        self.assertIn('synthetic-shared-code', self.client.get('/hub/door').text)
-        self.assertEqual(self.client.get('/hub/gen_url_code').status_code, 302)
         from door_code import user_url_code
 
+        self.sign_in()
+        self.assertIn('synthetic-shared-code', self.client.get('/hub/door').text)
+        form = self.door_form(self.client)
+        generate = '/hub/gen_url_code'
+        revoke = '/hub/revoke_url_code'
+        submit = '/hub/unlock_door_code'
+        browser = '/hub/open_door'
+        for path in (generate, revoke, submit, browser):
+            self.assertEqual(self.client.get(path).status_code, 405)
+        self.assertEqual(self.client.post(generate).status_code, 403)
+        self.assertEqual(self.client.post(generate, data=form).status_code, 303)
+        with closing(self.hub.get_db()) as db:
+            old_code = user_url_code(db, 'fixture')
+        self.assertEqual(self.client.post(generate, data=form).status_code, 303)
         with closing(self.hub.get_db()) as db:
             code = user_url_code(db, 'fixture')
         self.assertRegex(code, r'^[a-z0-9]{64}$')
+        self.assertNotEqual(code, old_code)
+
         visitor = self.hub.app.test_client()
-        self.assertIn(code, visitor.get(f'/hub/open_door_code/{code}').text)
-        with patch('web.unlock', return_value=(True, 'fixture unlocked')) as web_unlock:
-            response = visitor.get(f'/hub/open_door_code_json/{code}')
-            self.assertEqual(response.json, {'unlocked': True, 'message': 'fixture unlocked'})
-            response = visitor.post('/hub/unlock_door_code', data={'code': code})
-            self.assertIn('fixture unlocked', response.text)
-        self.assertEqual(web_unlock.call_args_list, [call('fixture'), call('fixture')])
+        other_visitor = self.hub.app.test_client()
+        link = f'/hub/open_door_code/{code}'
+        self.assertEqual(visitor.get(f'/hub/open_door_code/{old_code}').status_code, 404)
+        with patch('web.unlock', return_value=(True, 'internal controller details')) as unlock:
+            magic_form = dict(self.door_form(visitor, link), code=code)
+            self.assertEqual(visitor.get(f'/hub/open_door_code_json/{code}').status_code, 404)
+            self.assertEqual(visitor.post(submit, data={'code': code}).status_code, 403)
+            self.assertEqual(other_visitor.post(submit, data=magic_form).status_code, 403)
+            self.assertEqual(self.client.post(browser).status_code, 403)
+            unlock.assert_not_called()
+            response = visitor.post(submit, data=magic_form)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('Physical opening is unconfirmed', response.text)
+            unlock.assert_called_once_with('fixture')
+            self.assertEqual(self.client.post(revoke).status_code, 403)
+            self.assertEqual(self.client.post(revoke, data=form).status_code, 303)
+            self.assertEqual(visitor.post(submit, data=magic_form).status_code, 404)
+            unlock.assert_called_once()
+
+        with closing(self.hub.get_db()) as db:
+            self.assertEqual(user_url_code(db, 'fixture'), '')
+            events = db.execute("SELECT name, type, extra FROM events ORDER BY id").fetchall()
+            self.assertEqual([tuple(row) for row in events], [
+                ('fixture', 'door-unlock-fail', 'magic_link: csrf_rejected'),
+                ('fixture', 'door-unlock-fail', 'magic_link: csrf_rejected'),
+                ('fixture', 'door-unlock-fail', 'browser: csrf_rejected'),
+                ('fixture', 'door-unlock', 'magic_link: controller_acknowledged'),
+            ])
+
+    def test_door_failure_audit_and_protected_history(self):
+        history = '/hub/admin/door-history'
+        self.assertEqual(self.client.get(history).status_code, 302)
+        self.sign_in()
+        self.assertEqual(self.client.get(history).status_code, 403)
+        form = self.door_form(self.client)
+        with closing(self.hub.get_db()) as db, db:
+            db.execute("""INSERT INTO events (name, type, timestamp, extra)
+                          VALUES ('former-member', 'door-unlock', 1546300800, 'legacy-sensitive-detail')""")
+            db.execute("""INSERT INTO events (name, type, timestamp, extra)
+                          VALUES ('public-event', 'other-event', 1546300800, '')""")
+        with patch('web.unlock', side_effect=[(False, 'internal timeout'), OSError('broker-secret')]):
+            for status in (504, 502):
+                response = self.client.post('/hub/open_door', data=form)
+                self.assertEqual(response.status_code, status)
+                self.assertNotIn('broker-secret', response.text)
+        with closing(self.hub.get_db()) as db:
+            self.assertEqual([tuple(row) for row in db.execute(
+                "SELECT type, extra FROM events WHERE name='fixture' ORDER BY id"
+            )], [
+                ('door-unlock-fail', 'browser: no_acknowledgement'),
+                ('door-unlock-fail', 'browser: controller_error'),
+            ])
+            self.assertEqual(db.execute("SELECT extra FROM events WHERE name='former-member'").fetchone()[0],
+                             'legacy-sensitive-detail')
+        self.assertEqual([event['name'] for event in self.client.get('/spaceapi').json['events']], ['public-event'])
+
+        self.sign_in(director=True)
+        self.assertIn(history, self.client.get('/hub/admin').text)
+        view = self.client.get(history, query_string={'start': '2019-01-01', 'end': '2019-01-01',
+                                                      'member': 'former-member'})
+        self.assertEqual(view.status_code, 200)
+        self.assertIn('door-unlock', view.text)
+        self.assertIn('Unknown', view.text)
+        self.assertNotIn('legacy-sensitive-detail', view.text)
+        self.assertNotIn('Controller communication error', view.text)
+        self.assertIn('No door events', self.client.get(history, query_string={'member': 'missing'}).text)
+        self.assertIn('Controller communication error', self.client.get(history, query_string={'member': 'fixture'}).text)
+        self.assertEqual(self.client.get(history, query_string={'start': 'invalid'}).status_code, 400)
 
     def test_membership_lifecycle_and_door_revocation(self):
         from member import Member
@@ -890,10 +971,11 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.assertTrue(Member('fixture').is_active())
         self.assertFalse(Member('fixture').is_paid())
 
+        door_form = self.door_form(member_client)
         with patch('web.unlock', return_value=(True, 'unlocked')) as unlock:
-            self.assertEqual(member_client.get('/hub/open_door').status_code, 302)
+            self.assertEqual(member_client.post('/hub/open_door', data=door_form).status_code, 200)
             unlock.assert_called_once_with('fixture')
-        self.assertEqual(member_client.get('/hub/gen_url_code').status_code, 302)
+        self.assertEqual(member_client.post('/hub/gen_url_code', data=door_form).status_code, 303)
         with closing(self.hub.get_db()) as db:
             old_url_code = db.execute("SELECT code FROM url_codes").fetchone()[0]
 
@@ -928,20 +1010,29 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.assertIn('Keycloak synchronised.', director.get(listing).text)
         self.assertEqual(member_client.get('/hub/').status_code, 200)
         door = member_client.get('/hub/door').text
-        self.assertIn('synthetic-shared-code', door)
+        self.assertNotIn('synthetic-shared-code', door)
         self.assertNotIn(old_url_code, door)
 
         def assert_old_credentials_revoked():
-            self.assertEqual(member_client.get('/hub/open_door_code_json/' + old_url_code).status_code, 404)
-            form_response = member_client.post('/hub/unlock_door_code', data={'code': old_url_code})
+            self.assertEqual(member_client.get('/hub/open_door_code/' + old_url_code).status_code, 404)
+            form_response = member_client.post('/hub/unlock_door_code', data=dict(door_form, code=old_url_code))
             self.assertIn('Code not found', form_response.text)
 
         with patch('web.unlock') as web_unlock:
             for path in ('/hub/open_door', '/hub/gen_url_code'):
-                response = member_client.get(path)
+                response = member_client.post(path, data=door_form)
                 self.assertEqual(response.status_code, 403)
                 self.assertIn('active membership', response.text)
             assert_old_credentials_revoked()
+            # A stale credential row must still be denied by the membership check.
+            with closing(self.hub.get_db()) as db, db:
+                db.execute("INSERT INTO url_codes (code, username) VALUES ('stale-fixture', 'fixture')")
+            response = member_client.post('/hub/unlock_door_code', data=dict(door_form, code='stale-fixture'))
+            self.assertEqual(response.status_code, 403)
+            with closing(self.hub.get_db()) as db:
+                rows = db.execute("SELECT extra FROM events WHERE type='door-unlock-fail' ORDER BY id").fetchall()
+                self.assertEqual([row['extra'] for row in rows],
+                                 ['browser: inactive_member', 'magic_link: inactive_member'])
             with patch('membership_sync.sync_membership_groups') as sync:
                 response = director.post(reinstate, data=dict(form, reason='Readmitted', csrf_token=csrf))
                 self.assertEqual(response.status_code, 303)
@@ -952,12 +1043,13 @@ class Python3CompatibilityTest(unittest.TestCase):
             assert_old_credentials_revoked()
             web_unlock.assert_not_called()
 
-        self.assertEqual(member_client.get('/hub/gen_url_code').status_code, 302)
+        self.assertEqual(member_client.post('/hub/gen_url_code', data=door_form).status_code, 303)
         with closing(self.hub.get_db()) as db:
             new_url_code = db.execute("SELECT code FROM url_codes").fetchone()[0]
         self.assertNotEqual(new_url_code, old_url_code)
         with patch('web.unlock', return_value=(True, 'unlocked')) as unlock:
-            self.assertTrue(member_client.get('/hub/open_door_code_json/' + new_url_code).json['unlocked'])
+            self.assertEqual(member_client.post('/hub/unlock_door_code',
+                                                data=dict(door_form, code=new_url_code)).status_code, 200)
             unlock.assert_called_once_with('fixture')
 
         self.assertEqual(director.post(terminate, data=dict(form, reason='Second resignation', csrf_token=csrf)).status_code, 303)
@@ -1292,7 +1384,7 @@ class Python3CompatibilityTest(unittest.TestCase):
             broker.on_message(broker, None, SimpleNamespace(payload=b'ACK')),
         )
         with patch.object(mqtt, 'Client', return_value=broker) as client:
-            self.assertEqual(unlock(), (True, 'unlocked'))
+            self.assertEqual(unlock(), (True, 'Controller acknowledged the command'))
         client.assert_called_once_with(mqtt.CallbackAPIVersion.VERSION2,
                                        client_id='hackhub', protocol=mqtt.MQTTv5)
         broker.subscribe.assert_called_once_with('cmd')

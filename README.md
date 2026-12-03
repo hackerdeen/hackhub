@@ -234,7 +234,7 @@ former members**. Changes take effect immediately and record the reason and
 director. HackHub keeps membership history, payments and the user's Keycloak
 account. Electronic door access follows active membership regardless of arrears.
 Termination invalidates personal unlock URLs. Reinstated members can
-generate new credentials. The shared static door code stays available as before.
+generate new links. Only signed-in active members can see the keypad code.
 
 For an existing database, stop Apache, back up SQLite and run this once from
 the updated checkout before restarting Apache:
@@ -246,6 +246,18 @@ sudo -u hackhub .venv/bin/python -c 'import hackhub; from member import migrate_
 The migration adds two audit columns and invalidates credentials for accounts
 with older termination records. It preserves membership and payment records
 and can be rerun safely.
+
+## Door access history
+
+Browser unlocks and existing personal links require a confirmation POST. Members
+can revoke or regenerate their links on the Unlock Door page. The JSON unlock
+endpoint has been removed.
+
+Directors can filter **Admin → Door access history** by username and UTC date.
+The existing events table retains historical records. New records identify the
+access method and outcome. A controller acknowledgement leaves physical opening
+unconfirmed. Unknown or revoked links cannot be attributed to a member. No
+database migration is required.
 
 ## Apache
 
@@ -264,6 +276,7 @@ and can be rerun safely.
         Require all granted
     </Directory>
     ErrorLog ${APACHE_LOG_DIR}/hackhub-error.log
+    CustomLog ${APACHE_LOG_DIR}/hackhub-access.log "%a %t %m %>s %b"
 </VirtualHost>
 ```
 
@@ -276,6 +289,12 @@ sudo apache2ctl configtest
 sudo systemctl restart apache2
 curl -i -H 'Host: hackhub.fenden.uk' http://127.0.0.1/api/status/current
 ```
+
+Apply the same logging policy at the upstream HTTPS proxy and any global Apache
+loggers. Keep request paths, queries, referrers, and bodies out of logs because
+existing magic links carry credentials in the path. Check all log destinations
+with a synthetic link and rotate personal links previously exposed in logs.
+See the [Apache logging reference](https://httpd.apache.org/docs/2.4/mod/mod_log_config.html).
 
 Do not serve the checkout as a document root. Restrict backend access to the proxy. Use a trusted HTTPS certificate in production (or configure Apache TLS directly). For private OIDC testing, override `hackhub.fenden.uk` in the workstation's hosts file to point at the proxy, and trust its internal CA if applicable. Remove the override after testing.
 

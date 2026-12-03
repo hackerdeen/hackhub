@@ -32,12 +32,8 @@ def unlock(user=None):
     client.loop_start()
     try:
         if acknowledged.wait(timeout=4):
-            return True, "unlocked"
+            return True, "Controller acknowledged the command"
         return False, "Timeout waiting for lock to ACK command"
     finally:
         client.disconnect()
         client.loop_stop()
-
-
-if __name__ == "__main__":
-    print(unlock())
