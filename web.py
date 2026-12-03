@@ -1,7 +1,7 @@
 from flask import request, jsonify, Response, json, redirect, abort, render_template, session, json
 from hackhub import app, spaceapi, get_db, write_transaction, DOOR_CODE
 from member import Member, is_active_member
-from keycloak import membership_classification, user_profile
+from keycloak import complete_application_profile, membership_classification, user_profile
 from status import Status, new_status
 from event import new_event, recent_events
 from bank import bank
@@ -15,11 +15,12 @@ from joserfc.jwk import KeySet
 from requests import RequestException
 from settings import (
     OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_CALLBACK_URL,
-    OIDC_LOGOUT_REDIRECT_URL, MONTHLY_SUBSCRIPTION_RATES,
+    OIDC_LOGOUT_REDIRECT_URL, MONTHLY_SUBSCRIPTION_RATES, MEMBERSHIP_ARTICLES_URL,
 )
 from payments import membership
 from contextlib import closing
 from copy import deepcopy
+from secrets import compare_digest, token_urlsafe
 import datetime
 from time import time
 import urllib.request, urllib.parse, urllib.error
@@ -181,9 +182,6 @@ def hub_login_callback():
         return redirect('/hub/')
 
     session['application_identity'] = [OIDC_ISSUER, subject]
-    username = identity.get('preferred_username')
-    if isinstance(username, str) and username.strip():
-        session['application_username'] = username
     if director_until is not None:
         return redirect('/hub/admin/identity')
     return redirect('/hub/apply-for-membership')
@@ -209,7 +207,7 @@ def hub_apply_for_membership():
     if not identity or identity[0] != OIDC_ISSUER:
         return redirect('/hub/')
 
-    with (write_transaction() if request.method == 'POST' else closing(get_db())) as db:
+    with closing(get_db()) as db:
         member = db.execute(
             "SELECT username FROM member WHERE oidc_issuer=? AND oidc_subject=?", identity
         ).fetchone()
@@ -217,35 +215,66 @@ def hub_apply_for_membership():
             session['username'] = member['username']
             session['oidc_issuer'] = identity[0]
             session['oidc_subject'] = identity[1]
-            session.pop('application_username', None)
             session.pop('application_identity')
+            session.pop('application_csrf', None)
             return redirect('/hub/')
+        pending = db.execute("""
+            SELECT 1 FROM application WHERE oidc_issuer=? AND oidc_subject=?
+                AND accepted=0 AND ignored=0 AND membership_type IS NOT NULL
+        """, identity).fetchone()
 
-        existing = db.execute(
-            "SELECT 1 FROM application WHERE oidc_issuer=? AND oidc_subject=?", identity
-        ).fetchone()
-        if existing is None:
-            username = session.get('application_username')
-            if not username or db.execute("SELECT 1 FROM member WHERE username=?", (username,)).fetchone():
+    if pending:
+        return render_template('membership_apply_thanks.html', status=Status().status,
+                               account_url=f'{OIDC_ISSUER}/account/')
+
+    if request.method == 'POST':
+        csrf = session.get('application_csrf', '')
+        if not csrf or not compare_digest(csrf.encode(), request.form.get('csrf_token', '').encode()):
+            abort(403)
+        membership_type = request.form.get('membership_type')
+        adult = request.form.get('adult_confirmed') == 'yes'
+        distance = membership_type == 'remote' and request.form.get('distance_confirmed') == 'yes'
+        agreed = request.form.get('articles_agreed') == 'yes'
+        if membership_type not in ('standard', 'remote') or not adult or not agreed:
+            abort(400, 'Choose a membership type and provide the required confirmations.')
+        if membership_type == 'remote' and not distance:
+            abort(400, 'Confirm that you live more than 80 km from Mercat Cross, Aberdeen.')
+
+    profile = user_profile(identity[1])
+    complete = complete_application_profile(profile)
+    if complete:
+        username = profile['username'].strip()
+        with closing(get_db()) as db:
+            if db.execute("SELECT 1 FROM member WHERE username=?", (username,)).fetchone():
                 abort(403, 'Ask a director to link your Keycloak account to your HackHub membership.')
-            if request.method == 'GET':
-                return render_template('membership_apply.html', status=Status().status)
 
-            fields = [request.form[name] for name in ('realname', 'nickname', 'email', 'address')]
-            changed = db.execute("""
-                INSERT INTO application (username, realname, nickname, email, address, received,
-                                         oidc_issuer, oidc_subject)
-                VALUES (?, ?, ?, ?, ?, strftime('%s', 'now'), ?, ?)
-                ON CONFLICT(username) DO UPDATE SET realname=excluded.realname,
-                    nickname=excluded.nickname, email=excluded.email, address=excluded.address,
-                    received=excluded.received, oidc_issuer=excluded.oidc_issuer,
-                    oidc_subject=excluded.oidc_subject
-                WHERE application.oidc_subject IS NULL AND application.accepted=0 AND application.ignored=0
-            """, (username, *fields, *identity)).rowcount
-            if not changed:
-                abort(409, 'This username has another application. Contact a director.')
+    if request.method == 'GET' or not complete:
+        if 'application_csrf' not in session:
+            session['application_csrf'] = token_urlsafe(32)
+        return render_template(
+            'membership_apply.html', profile=profile, complete=complete,
+            account_url=f'{OIDC_ISSUER}/account/', rates=MONTHLY_SUBSCRIPTION_RATES,
+            articles_url=MEMBERSHIP_ARTICLES_URL, status=Status().status,
+        ), 200 if request.method == 'GET' else (503 if profile is None else 422)
 
-    return render_template('membership_apply_thanks.html', status=Status().status)
+    with write_transaction() as db:
+        if db.execute("""
+            SELECT 1 FROM member WHERE username=? OR (oidc_issuer=? AND oidc_subject=?)
+        """, (username, *identity)).fetchone():
+            abort(409, 'This account or username now belongs to a member.')
+        # Supersede a pre-confirmation application without replacing its historical details.
+        db.execute("""
+            UPDATE application SET ignored=1
+            WHERE oidc_issuer=? AND oidc_subject=? AND accepted=0 AND ignored=0 AND membership_type IS NULL
+        """, identity)
+        db.execute("""
+            INSERT INTO application (username, realname, nickname, email, address, received,
+                oidc_issuer, oidc_subject, membership_type, adult_confirmed, distance_confirmed, articles_agreed)
+            VALUES (?, ?, '', ?, ?, unixepoch(), ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (oidc_issuer, oidc_subject) WHERE accepted=0 AND ignored=0 DO NOTHING
+        """, (username, profile['legal_name'].strip(), profile['email'].strip(), profile['postal_address'].strip(),
+              *identity, membership_type, adult, distance, agreed))
+    return redirect('/hub/apply-for-membership', code=303)
 
 
 @app.route('/hub/profile')

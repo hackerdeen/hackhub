@@ -16,6 +16,7 @@ status_api_secrets = {}
 MESSAGES_FILE = "msgs.txt"
 KEYCLOAK_OIDC_CLIENT_UUID = ""
 MONTHLY_SUBSCRIPTION_RATES = {"standard": "20.00", "remote": "2.50"}
+MEMBERSHIP_ARTICLES_URL = "https://57north.org.uk/about"
 
 # Deployment settings can override these defaults.
 from local_settings import *

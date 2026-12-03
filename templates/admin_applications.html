@@ -1,40 +1,60 @@
 {% extends "base.html" %}
 {% block title %}Membership Applications{% endblock %}
 {% block content %}
-<h2>Membership Applications</h2>
-
-{% if applications %}
-<table>
-  <tr><th>Username</th>
-    <th>Real Name</th>
-    <th>Nickname</th>
-    <th>Email</th>
-    <th>Address</th>
-    <th>Received</th>
-    <th></th>
-</tr>
+<h2>Membership applications</h2>
 {% for application in applications %}
-<tr>
-	<td>{{ application['username'] }}</td>
-	<td>{{ application.realname }}</td>
-	<td>{{ application.nickname }}</td>
-	<td>{{ application.email }}</td>
-	<td>{{ application.address }}</td>
-	<td>{{ application.received|ts2readable }}</td>
-	<td>
-	{% if application.oidc_subject %}
-	<form action="/hub/admin/applications" method="post">
-	<input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
-	<input type="hidden" name="id" value="{{ application.id }}" />
-	<input type="submit" value="Accept application" class="submit"/>
-	</form>
-	{% else %}Awaiting a fresh Keycloak application{% endif %}
-	</td> 
-</tr>
-{% endfor %}
-</table>
+{% set profile = profiles.get(application.id) %}
+{% set pending = not application.accepted and not application.ignored %}
+<section>
+    <h3>{{ profile.legal_name if profile and profile.legal_name else application.realname or application.username }}</h3>
+    {% if profile %}
+    <dl>
+        <dt>Keycloak username</dt><dd>{{ profile.username or 'Missing' }}</dd>
+        <dt>Keycloak legal name</dt><dd>{{ profile.legal_name or 'Missing' }}</dd>
+        <dt>Keycloak email</dt><dd>{{ profile.email or 'Missing' }}</dd>
+        <dt>Keycloak postal address</dt><dd>{{ profile.postal_address|nl2br if profile.postal_address else 'Missing' }}</dd>
+    </dl>
+    {% elif not application.notified_at %}
+    <p>Current Keycloak details are unavailable.</p>
+    {% endif %}
+    <p>Received {{ application.received|ts2readable or 'date unavailable' }}.</p>
+    <p>Requested membership: {{ application.membership_type|capitalize if application.membership_type else 'Unrecorded' }}.</p>
+    <ul>
+        <li>Age 18 or over: {{ 'Confirmed' if application.adult_confirmed else 'Unrecorded' }}</li>
+        {% if application.membership_type == 'remote' %}
+        <li>Residence more than 80 km from Mercat Cross: {{ 'Confirmed' if application.distance_confirmed else 'Unrecorded' }}</li>
+        {% endif %}
+        <li>Company membership, Articles and £1 guarantee: {{ 'Agreed' if application.articles_agreed else 'Unrecorded' }}</li>
+    </ul>
+    {% if pending %}
+    <form method="post">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <input type="hidden" name="id" value="{{ application.id }}">
+        {% if application.membership_type and application.adult_confirmed and application.articles_agreed
+              and (application.membership_type != 'remote' or application.distance_confirmed) and complete_profile(profile) %}
+        <button type="submit" name="action" value="accept">Accept application</button>
+        {% elif not application.membership_type %}
+        <p>Awaiting a fresh application with confirmations.</p>
+        {% else %}
+        <p>Acceptance requires a complete Keycloak profile and the required confirmations.</p>
+        {% endif %}
+        <button type="submit" name="action" value="reject">Reject application</button>
+    </form>
+    {% else %}
+    <p>{{ 'Accepted' if application.accepted else 'Rejected' }} on {{ application.decided_at|ts2readable }} by {{ application.decided_by }}.</p>
+    {% if application.notified_at %}
+    <p>Applicant notified on {{ application.notified_at|ts2readable }} by {{ application.notified_by }}.</p>
+    {% else %}
+    <p>Notify the applicant of the decision, then record the notification here.</p>
+    <form method="post">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <input type="hidden" name="id" value="{{ application.id }}">
+        <button type="submit" name="action" value="notify">Record notification sent</button>
+    </form>
+    {% endif %}
+    {% endif %}
+</section>
 {% else %}
-<p>There are not currently any applications</p>
-{% endif %}
-
+<p>There are no applications to review.</p>
+{% endfor %}
 {% endblock %}

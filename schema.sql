@@ -102,20 +102,29 @@ CREATE TABLE email_prefs (
 
 DROP TABLE IF EXISTS application;
 CREATE TABLE application (
-       id integer primary key autoincrement,
-       accepted integer not null default 0,
-       username text not null unique,
-       realname text not null,
-       nickname text not null,
-       email text not null,
-       address text not null,
-       received integer not null default 0,
-       ignored integer not null default 0,
-       ignored_by text,
-       oidc_issuer text,
-       oidc_subject text
-       );
-CREATE UNIQUE INDEX application_oidc_identity ON application (oidc_issuer, oidc_subject);
+    id integer primary key autoincrement,
+    accepted integer not null default 0,
+    username text not null,
+    realname text not null,
+    nickname text not null,
+    email text not null,
+    address text not null,
+    received integer not null default 0,
+    ignored integer not null default 0,
+    ignored_by text,
+    oidc_issuer text,
+    oidc_subject text,
+    membership_type text CHECK (membership_type IN ('standard', 'remote')),
+    adult_confirmed integer not null default 0,
+    distance_confirmed integer not null default 0,
+    articles_agreed integer not null default 0,
+    decided_at integer,
+    decided_by text,
+    notified_at integer,
+    notified_by text
+);
+CREATE UNIQUE INDEX application_oidc_identity ON application (oidc_issuer, oidc_subject)
+    WHERE accepted=0 AND ignored=0;
 
 DROP TABLE IF EXISTS url_codes;
 CREATE TABLE url_codes (

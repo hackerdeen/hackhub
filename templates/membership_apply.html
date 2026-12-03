@@ -1,14 +1,32 @@
 {% extends "base.html" %}
-{% block title %}Apply For Membership{% endblock %}
+{% block title %}Apply for Membership{% endblock %}
 {% block content %}
-<h2>Apply For Membership</h2>
-<form action="/hub/apply-for-membership" method="post">
-<table>
-<tr><th>Realname</th><td><input type="text" name="realname" /></td></tr>
-<tr><th>Nickname</th><td><input type="text" name="nickname" /></td></tr>
-<tr><th>Email</th><td><input type="text" name="email" /></td></tr>
-<tr><th>Address</th><td><input type="text" name="address" /></td></tr>
-</table>
-<p><input type="submit" class="submit" value="Apply" /></p>
+<h2>Apply for membership</h2>
+{% if profile %}
+<dl>
+    <dt>Username</dt><dd>{{ profile.username or 'Missing' }}</dd>
+    <dt>Legal name</dt><dd>{{ profile.legal_name or 'Missing' }}</dd>
+    <dt>Email</dt><dd>{{ profile.email or 'Missing' }}</dd>
+    <dt>Postal address</dt><dd>{{ profile.postal_address|nl2br if profile.postal_address else 'Missing' }}</dd>
+</dl>
+{% else %}
+<p>Your Keycloak profile is unavailable. Try again later.</p>
+{% endif %}
+<p><a href="{{ account_url }}">Update your details in the Keycloak Account Console</a>, then return here.</p>
+{% if complete %}
+<form method="post">
+    <input type="hidden" name="csrf_token" value="{{ session.application_csrf }}">
+    <fieldset>
+        <legend>Membership type</legend>
+        <p><label><input type="radio" name="membership_type" value="standard" required> Standard · £{{ rates.standard }} per month</label></p>
+        <p><label><input type="radio" name="membership_type" value="remote" required> Remote · £{{ rates.remote }} per month minimum</label></p>
+    </fieldset>
+    <p><label><input type="checkbox" name="adult_confirmed" value="yes" required> I am aged 18 or over.</label></p>
+    <p><label><input type="checkbox" name="distance_confirmed" value="yes"> For remote membership, I live more than 80 km in a straight line from Mercat Cross, Aberdeen.</label></p>
+    <p><label><input type="checkbox" name="articles_agreed" value="yes" required> I agree to become a member of 57North Hacklab Ltd and abide by its Articles of Association, including the £1 guarantee if the company is wound up.</label> <a href="{{ articles_url }}">Read the Articles of Association</a>.</p>
+    <button type="submit">Submit application</button>
 </form>
+{% elif profile %}
+<p>Complete all four personal details before applying.</p>
+{% endif %}
 {% endblock %}

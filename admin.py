@@ -3,7 +3,7 @@ from collections import defaultdict
 from contextlib import closing
 from hackhub import app, get_db, write_transaction
 from member import Member, all_member, active_members, change_membership
-from keycloak import user_classification, user_profile
+from keycloak import complete_application_profile, user_classification, user_profile
 from status import Status, new_status
 import settings
 import datetime, time
@@ -99,31 +99,75 @@ def admin_applications():
     if request.method == 'GET':
         with closing(get_db()) as db:
             applications = db.execute("""
-                SELECT id, username, realname, nickname, email, address, received, oidc_subject
-                FROM application WHERE accepted=0 AND ignored=0 ORDER BY id DESC
+                SELECT * FROM application
+                WHERE (accepted=0 AND ignored=0) OR decided_at IS NOT NULL
+                ORDER BY received DESC, id DESC
             """).fetchall()
-        return render_template('admin_applications.html', applications=applications)
-    else:
-        with write_transaction() as db:
-            row = db.execute("""
-                SELECT username, realname, nickname, email, address, oidc_issuer, oidc_subject
-                FROM application WHERE id=? AND accepted=0 AND ignored=0
-            """, (request.form['id'],)).fetchone()
-            if row is None:
-                return redirect('/hub/admin/applications')
-            if row['oidc_issuer'] != settings.OIDC_ISSUER or not row['oidc_subject']:
-                abort(409, 'The applicant must sign in with Keycloak and submit a fresh application.')
+        profiles = {}
+        for row in applications:
+            if (row['oidc_issuer'] == settings.OIDC_ISSUER and row['oidc_subject']
+                    and row['notified_at'] is None):
+                profiles[row['id']] = user_profile(row['oidc_subject'])
+        return render_template('admin_applications.html', applications=applications, profiles=profiles,
+                               complete_profile=complete_application_profile)
+
+    action = request.form.get('action')
+    application_id = request.form.get('id', type=int)
+    if action not in ('accept', 'reject', 'notify') or application_id is None:
+        abort(400)
+    actor = session['username']
+    profile = None
+    if action == 'accept':
+        with closing(get_db()) as db:
+            row = db.execute("SELECT * FROM application WHERE id=?", (application_id,)).fetchone()
+        if row is None:
+            abort(404)
+        if row['accepted'] or row['ignored']:
+            abort(409, 'This application has already been decided.')
+        if (row['oidc_issuer'] != settings.OIDC_ISSUER or not row['oidc_subject']
+                or row['membership_type'] not in ('standard', 'remote')
+                or not row['adult_confirmed'] or not row['articles_agreed']
+                or (row['membership_type'] == 'remote' and not row['distance_confirmed'])):
+            abort(409, 'The applicant must submit a new application with the required confirmations.')
+        profile = user_profile(row['oidc_subject'])
+        if not complete_application_profile(profile):
+            abort(503 if profile is None else 409, 'A complete Keycloak profile is required for acceptance.')
+
+    with write_transaction() as db:
+        row = db.execute("SELECT * FROM application WHERE id=?", (application_id,)).fetchone()
+        if row is None:
+            abort(404)
+        if action == 'notify':
+            changed = db.execute("""
+                UPDATE application SET notified_at=unixepoch(), notified_by=?
+                WHERE id=? AND decided_at IS NOT NULL AND notified_at IS NULL
+            """, (actor, application_id)).rowcount
+            if not changed:
+                abort(409, 'This application has no decision awaiting notification.')
+        elif row['accepted'] or row['ignored']:
+            abort(409, 'This application is no longer pending.')
+        elif action == 'reject':
+            db.execute("""
+                UPDATE application SET ignored=1, ignored_by=?, decided_at=unixepoch(), decided_by=?
+                WHERE id=?
+            """, (actor, actor, application_id))
+        else:
+            username = profile['username'].strip()
+            legal_name = profile['legal_name'].strip()
             created = db.execute("""
                 INSERT INTO member (username, realname, nickname, email, address, oidc_issuer,
                                     oidc_subject, key, adm, remote)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
                 ON CONFLICT DO NOTHING
-            """, tuple(row)).rowcount
+            """, (username, legal_name, username, profile['email'].strip(), profile['postal_address'].strip(),
+                  row['oidc_issuer'], row['oidc_subject'], row['membership_type'] == 'remote')).rowcount
             if not created:
                 abort(409, 'The username or Keycloak account is already associated with a member.')
-            username = row['username']
-            db.execute("UPDATE application SET accepted=1 WHERE id=?", (request.form['id'],))
+            db.execute("""
+                UPDATE application SET accepted=1, decided_at=unixepoch(), decided_by=? WHERE id=?
+            """, (actor, application_id))
 
+    if action == 'accept':
         import ldap
         from ldap.dn import escape_dn_chars
 
@@ -137,7 +181,8 @@ def admin_applications():
         finally:
             connection.unbind_s()
 
-        return redirect('/hub/admin')
+    return redirect('/hub/admin/applications', code=303)
+
 
 @app.route('/hub/admin/balance', methods=['GET', 'POST'])
 @admin_required

@@ -83,8 +83,8 @@ HackHub signs members in by the validated OIDC issuer and subject. Existing
 members need an explicit link. An unlinked director can link their own
 identity at sign-in, then link other records under **Admin → Active and former
 members → Link a Keycloak account** using the user ID from Keycloak. New
-applicants are linked on approval. Pending applications from before the
-migration must be resubmitted after signing in.
+applicants are linked on approval. Applicants with older pending applications must sign in
+and submit the new confirmations.
 
 Set `KEYCLOAK_SERVICE_CLIENT_ID` to `hackhub-service` and set its separate
 `KEYCLOAK_SERVICE_CLIENT_SECRET` in `local_settings.py`. Enable service accounts
@@ -150,6 +150,23 @@ sudo -u hackhub .venv/bin/python -c 'from hackhub import init_db, new_status; in
 ```
 
 Never initialise a restored database.
+
+## Membership applications
+
+Applicants confirm eligibility and agreement to the Articles using their
+current Keycloak details. Directors review and decide applications under
+**Admin → Applications**, contact applicants directly, then select **Record
+notification sent**. Acceptance records the approved membership type locally
+and retains the LDAP approval step. Configure `MEMBERSHIP_ARTICLES_URL` if
+you have a direct link to the current Articles.
+
+Back up SQLite and run this migration before restarting Apache on an existing
+installation. It preserves application history and allows a new application
+after rejection.
+
+```sh
+sudo -u hackhub .venv/bin/python -c 'from hackhub import migrate_membership_applications; migrate_membership_applications()'
+```
 
 ## Membership lifecycle
 

@@ -42,11 +42,38 @@ def migrate_oidc_identities():
             for column in ('oidc_issuer', 'oidc_subject'):
                 if column not in columns:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+            predicate = 'WHERE accepted=0 AND ignored=0' if table == 'application' and 'membership_type' in columns else ''
             db.execute(f"""
                 CREATE UNIQUE INDEX IF NOT EXISTS {table}_oidc_identity
-                ON {table} (oidc_issuer, oidc_subject)
+                ON {table} (oidc_issuer, oidc_subject) {predicate}
             """)
-        
+
+
+def migrate_membership_applications():
+    """Preserve the original application rows while allowing a new application after rejection."""
+    schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+    application_schema = schema.split("DROP TABLE IF EXISTS application;", 1)[1].split(
+        "DROP TABLE IF EXISTS url_codes;", 1
+    )[0]
+    create_table, create_index = application_schema.strip().rstrip(';').split(';')
+    with write_transaction() as db:
+        columns = {row['name'] for row in db.execute("PRAGMA table_info(application)")}
+        if 'membership_type' in columns:
+            return
+        sequence = db.execute("SELECT seq FROM sqlite_sequence WHERE name='application'").fetchone()
+        db.execute("ALTER TABLE application RENAME TO old_application")
+        db.execute(create_table)
+        fields = ["id", "accepted", "username", "realname", "nickname", "email", "address",
+                  "received", "ignored", "ignored_by"]
+        fields += [name for name in ("oidc_issuer", "oidc_subject") if name in columns]
+        fields = ", ".join(fields)
+        db.execute(f"INSERT INTO application ({fields}) SELECT {fields} FROM old_application")
+        db.execute("DROP TABLE old_application")
+        if sequence:
+            db.execute("UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='application'", (sequence['seq'],))
+        db.execute(create_index)
+
+
 # Web API
 
 from flask import Flask

@@ -78,3 +78,10 @@ def user_profile(subject):
         'postal_address': attribute('postal_address'),
         'payment_reference': attribute('payment_reference'),
     }
+
+
+def complete_application_profile(profile):
+    return bool(profile) and all(
+        isinstance(profile.get(field), str) and profile[field].strip()
+        for field in ('username', 'legal_name', 'email', 'postal_address')
+    )

@@ -333,20 +333,47 @@ class Python3CompatibilityTest(unittest.TestCase):
                             self.assertEqual(response.status_code, 403, (rule.rule, method))
 
     def test_oidc_applicant(self):
+        path = '/hub/apply-for-membership'
+        profile = {'username': 'current-name', 'legal_name': 'New Applicant',
+                   'email': 'new@example.invalid', 'postal_address': 'Applicant Street'}
         with ExitStack() as stack:
-            state, _ = self.oidc_provider(stack, username='new-applicant', subject='applicant-subject')
+            state, _ = self.oidc_provider(stack, username='old-name', subject='applicant-subject')
+            self.assertEqual(self.oidc_callback(state).location, path)
             with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
-                session['username'] = 'fixture'
-            self.assertEqual(self.oidc_callback(state).location, '/hub/apply-for-membership')
-            with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
-                self.assertEqual(dict(session), {'application_username': 'new-applicant',
-                                                 'application_identity': [ISSUER, 'applicant-subject']})
-            self.assertEqual(self.client.get('/hub/', base_url=LOGOUT_REDIRECT).location, '/hub/login')
-            form = {'realname': 'New Applicant', 'nickname': 'new', 'email': 'new@example.invalid', 'address': ''}
-            self.assertEqual(self.client.post('/hub/apply-for-membership', base_url=LOGOUT_REDIRECT,
-                                              data=form).status_code, 200)
+                self.assertEqual(dict(session), {'application_identity': [ISSUER, 'applicant-subject']})
+        self.assertEqual(self.client.get('/hub/', base_url=LOGOUT_REDIRECT).location, '/hub/login')
+
+        with patch('web.user_profile', return_value=profile) as lookup:
+            page = self.client.get(path, base_url=LOGOUT_REDIRECT)
+            for value in (*profile.values(), ISSUER + '/account/', '£20.00', '£2.50', '£1 guarantee'):
+                self.assertIn(value, page.text)
+            self.assertNotIn('name="realname"', page.text)
+            csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)[1]
+            form = {'membership_type': 'remote', 'adult_confirmed': 'yes', 'distance_confirmed': 'yes',
+                    'articles_agreed': 'yes', 'csrf_token': csrf, 'email': 'spoof@example.invalid'}
+            for field in ('adult_confirmed', 'distance_confirmed', 'articles_agreed', 'membership_type'):
+                response = self.client.post(path, base_url=LOGOUT_REDIRECT,
+                                            data={key: value for key, value in form.items() if key != field})
+                self.assertEqual(response.status_code, 400, field)
+            self.assertEqual(self.client.post(path, base_url=LOGOUT_REDIRECT,
+                                              data=dict(form, csrf_token='wrong')).status_code, 403)
+            lookup.return_value = dict(profile, postal_address=' ')
+            self.assertEqual(self.client.post(path, base_url=LOGOUT_REDIRECT, data=form).status_code, 422)
+            lookup.return_value = None
+            self.assertEqual(self.client.post(path, base_url=LOGOUT_REDIRECT, data=form).status_code, 503)
             with closing(self.hub.get_db()) as db:
-                self.assertEqual(db.execute('SELECT username FROM application').fetchone()[0], 'new-applicant')
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM application').fetchone()[0], 0)
+            lookup.return_value = profile
+            self.assertEqual(self.client.post(path, base_url=LOGOUT_REDIRECT, data=form).status_code, 303)
+            self.assertIn('Your application is pending.', self.client.post(
+                path, base_url=LOGOUT_REDIRECT, data=form,
+            ).text)
+        with closing(self.hub.get_db()) as db:
+            row, = db.execute('SELECT * FROM application').fetchall()
+            self.assertEqual((row['username'], row['email'], row['oidc_issuer'], row['oidc_subject']),
+                             ('current-name', 'new@example.invalid', ISSUER, 'applicant-subject'))
+            self.assertEqual((row['membership_type'], row['adult_confirmed'], row['distance_confirmed'],
+                              row['articles_agreed']), ('remote', 1, 1, 1))
 
     def test_oidc_linked_identity_survives_keycloak_rename(self):
         with ExitStack() as stack:
@@ -359,7 +386,11 @@ class Python3CompatibilityTest(unittest.TestCase):
         with ExitStack() as stack:
             state, _ = self.oidc_provider(stack, subject='different-subject')
             self.assertEqual(self.oidc_callback(state).location, '/hub/apply-for-membership')
-            self.assertEqual(self.client.get('/hub/apply-for-membership', base_url=LOGOUT_REDIRECT).status_code, 403)
+            with patch('web.user_profile', return_value={
+                'username': 'fixture', 'legal_name': 'Other Account',
+                'email': 'other@example.invalid', 'postal_address': 'Other Street',
+            }):
+                self.assertEqual(self.client.get('/hub/apply-for-membership', base_url=LOGOUT_REDIRECT).status_code, 403)
             self.assertEqual(self.client.get('/hub/', base_url=LOGOUT_REDIRECT).location, '/hub/login')
 
     def test_director_identity_link_and_bootstrap_scope(self):
@@ -558,23 +589,33 @@ class Python3CompatibilityTest(unittest.TestCase):
                     self.assertEqual(transport.call_count, 1)
                 with self.client.session_transaction(base_url=LOGOUT_REDIRECT) as session:
                     self.assertNotIn('username', session)
-                    self.assertNotIn('application_username', session)
+                    self.assertNotIn('application_identity', session)
 
     def test_ldap_approval(self):
         self.sign_in(director=True)
         with closing(self.hub.get_db()) as db:
-            db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer, oidc_subject)
-                          VALUES ('élise, test', 'Élise Test', 'élise', 'app@example.invalid', '', ?, 'new-subject')""", (ISSUER,))
+            db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer,
+                          oidc_subject, membership_type, adult_confirmed, distance_confirmed, articles_agreed)
+                          VALUES ('old-name', 'Old Name', '', 'old@example.invalid', 'Old Address', ?,
+                                  'new-subject', 'remote', 1, 1, 1)""", (ISSUER,))
             db.commit()
+        profile = {'username': 'élise, test', 'legal_name': 'Élise Test',
+                   'email': 'app@example.invalid', 'postal_address': 'Current Address'}
         ldap = ModuleType('ldap')
         ldap.MOD_ADD = 0
         connection = Mock()
         ldap.initialize = Mock(return_value=connection)
         dn = ModuleType('ldap.dn')
         dn.escape_dn_chars = Mock(return_value=r'élise\, test')
-        csrf = self.admin_form_token(self.client, '/hub/admin/applications')
-        with patch.dict(sys.modules, {'ldap': ldap, 'ldap.dn': dn}):
-            self.assertEqual(self.client.post('/hub/admin/applications', data={'id': 1, 'csrf_token': csrf}).status_code, 302)
+        path = '/hub/admin/applications'
+        with patch.dict(sys.modules, {'ldap': ldap, 'ldap.dn': dn}), patch('admin.user_profile', return_value=profile):
+            page = self.client.get(path)
+            self.assertIn('Current Address', page.text)
+            self.assertNotIn('Old Address', page.text)
+            self.assertIn('Requested membership: Remote', page.text)
+            csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)[1]
+            response = self.client.post(path, data={'id': 1, 'action': 'accept', 'csrf_token': csrf})
+            self.assertEqual(response.status_code, 303)
         ldap.initialize.assert_called_once_with('ldaps://ldap.example.invalid')
         connection.simple_bind_s.assert_called_once_with('uid=fixture,dc=example', 'synthetic-bind-password')
         dn.escape_dn_chars.assert_called_once_with('élise, test')
@@ -582,9 +623,82 @@ class Python3CompatibilityTest(unittest.TestCase):
             'cn=members,dc=example', [(0, 'member', [r'uid=élise\, test,ou=users,dc=example'.encode()])])
         connection.unbind_s.assert_called_once()
         with closing(self.hub.get_db()) as db:
-            member = db.execute("SELECT remote, oidc_issuer, oidc_subject FROM member WHERE username='élise, test'").fetchone()
-            self.assertEqual(tuple(member), (0, ISSUER, 'new-subject'))
-            self.assertEqual(db.execute("SELECT accepted FROM application WHERE id=1").fetchone()[0], 1)
+            member = db.execute("SELECT remote, oidc_issuer, oidc_subject, address FROM member WHERE username='élise, test'").fetchone()
+            self.assertEqual(tuple(member), (1, ISSUER, 'new-subject', 'Current Address'))
+            decision = db.execute("SELECT accepted, decided_by, decided_at, address FROM application").fetchone()
+            self.assertEqual((decision['accepted'], decision['decided_by'], decision['address']), (1, 'fixture', 'Old Address'))
+            self.assertIsNotNone(decision['decided_at'])
+
+    def test_application_rejection_notification_and_reapplication(self):
+        self.sign_in(director=True)
+        with closing(self.hub.get_db()) as db:
+            db.execute("""INSERT INTO application (username, realname, nickname, email, address, oidc_issuer,
+                          oidc_subject, membership_type, adult_confirmed, articles_agreed)
+                          VALUES ('new', 'New', '', 'new@example.invalid', 'Old Address', ?,
+                                  'new-subject', 'standard', 1, 1)""", (ISSUER,))
+            db.commit()
+        path = '/hub/admin/applications'
+        csrf = self.admin_form_token(self.client, path)
+        form = {'id': 1, 'csrf_token': csrf}
+        self.assertEqual(self.client.post(path, data=dict(form, action='accept')).status_code, 503)
+        self.assertEqual(self.client.post(path, data=dict(form, action='notify')).status_code, 409)
+        self.assertEqual(self.client.post(path, data=dict(form, action='reject')).status_code, 303)
+        self.assertIn('Record notification sent', self.client.get(path).text)
+        self.assertEqual(self.client.post(path, data=dict(form, action='notify')).status_code, 303)
+        self.assertIn('Applicant notified', self.client.get(path).text)
+        self.assertEqual(self.client.post(path, data=dict(form, action='notify')).status_code, 409)
+        self.assertEqual(self.client.post(path, data=dict(form, action='accept')).status_code, 409)
+
+        applicant = self.hub.app.test_client()
+        with applicant.session_transaction() as session:
+            session['application_identity'] = [ISSUER, 'new-subject']
+        path = '/hub/apply-for-membership'
+        with patch('web.user_profile', return_value={
+            'username': 'new', 'legal_name': 'New', 'email': 'new@example.invalid', 'postal_address': 'New Address',
+        }):
+            csrf = self.admin_form_token(applicant, path)
+            self.assertEqual(applicant.post(path, data={'csrf_token': csrf, 'membership_type': 'standard',
+                                    'adult_confirmed': 'yes', 'articles_agreed': 'yes'}).status_code, 303)
+        with closing(self.hub.get_db()) as db:
+            rejected, pending = db.execute("SELECT * FROM application ORDER BY id").fetchall()
+            self.assertEqual((rejected['ignored'], rejected['decided_by'], rejected['notified_by'],
+                              rejected['address']), (1, 'fixture', 'fixture', 'Old Address'))
+            self.assertGreaterEqual(rejected['notified_at'], rejected['decided_at'])
+            self.assertEqual((pending['ignored'], pending['address']), (0, 'New Address'))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM member").fetchone()[0], 1)
+
+    def test_application_migration_preserves_legacy_records(self):
+        from sqlite3 import IntegrityError
+
+        with closing(self.hub.get_db()) as db:
+            db.execute("DROP TABLE application")
+            db.execute("""
+                CREATE TABLE application (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, accepted INTEGER NOT NULL DEFAULT 0,
+                    username TEXT NOT NULL UNIQUE, realname TEXT NOT NULL, nickname TEXT NOT NULL,
+                    email TEXT NOT NULL, address TEXT NOT NULL, received INTEGER NOT NULL DEFAULT 0,
+                    ignored INTEGER NOT NULL DEFAULT 0, ignored_by TEXT, oidc_issuer TEXT, oidc_subject TEXT
+                )
+            """)
+            db.execute("CREATE UNIQUE INDEX application_oidc_identity ON application (oidc_issuer, oidc_subject)")
+            legacy = (7, 0, 'legacy', 'Legacy Name', 'Legacy Nick', 'legacy@example.invalid',
+                      'Legacy Address', 1234, 1, 'historic-director', ISSUER, 'legacy-subject')
+            db.execute("INSERT INTO application VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", legacy)
+            db.execute("UPDATE sqlite_sequence SET seq=42 WHERE name='application'")
+            db.commit()
+        self.hub.migrate_membership_applications()
+        self.hub.migrate_membership_applications()
+        with closing(self.hub.get_db()) as db:
+            row = db.execute("SELECT * FROM application WHERE id=7").fetchone()
+            self.assertEqual(tuple(row)[:12], legacy)
+            self.assertIsNone(row['decided_at'])
+            new_application = """
+                INSERT INTO application (username, realname, nickname, email, address, oidc_issuer, oidc_subject)
+                VALUES ('legacy', 'Name', '', 'email@example.invalid', 'Address', ?, 'legacy-subject')
+            """
+            self.assertEqual(db.execute(new_application, (ISSUER,)).lastrowid, 43)
+            with self.assertRaises(IntegrityError):
+                db.execute(new_application, (ISSUER,))
 
     def test_door_routes_with_synthetic_codes(self):
         self.sign_in()
