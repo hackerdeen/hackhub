@@ -3,8 +3,6 @@ from io import BytesIO
 
 from flask import jsonify
 from hackhub import app
-import settings
-#
 
 @app.route("/api/membership", methods=['GET'])
 def api_membership():
@@ -43,14 +41,3 @@ def api_membership_graph():
             plt.close(fig)
 
     return page.format(data)
-     
-def members_list():
-    from payments import member_list
-    page = ''
-    for email, name in list(member_list().items()):
-        line = name + " " + email + "\n"
-        page += line
-    return page
-
-if settings.EMAIL_LIST_PATH:
-    app.add_url_rule(settings.EMAIL_LIST_PATH, view_func=members_list, methods=['GET'])

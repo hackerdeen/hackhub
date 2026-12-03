@@ -80,11 +80,8 @@ from flask import Flask
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 
-from api_member import *
 from api_status import *
 from api_membership import *
-from api_irc import *
-from api_sms import *
 from web import *
 from admin import *
 import company_records

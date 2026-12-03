@@ -1,5 +1,4 @@
 SECRET_KEY = "" # Some random data
-EMAIL_LIST_PATH = "" # URL path to the email list
 OIDC_ISSUER = "https://sso.57north.org.uk/realms/57north"
 OIDC_CLIENT_ID = "hackhub-dev"
 OIDC_CLIENT_SECRET = "" # Keycloak client secret

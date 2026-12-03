@@ -155,14 +155,7 @@ def is_active_member(db, username):
     """, (username,)).fetchone() is not None
 
 
-def revoke_door_credentials(db, username, timestamp):
-    # Retain SMS codes as used so their text cannot be issued again.
-    db.execute("""
-        UPDATE door_codes SET used=? WHERE used IS NULL AND EXISTS (
-            SELECT 1 FROM door_codes AS previous
-            WHERE previous.user=? AND instr(previous.code, door_codes.code)
-        )
-    """, (timestamp, username))
+def revoke_door_credentials(db, username):
     db.execute("DELETE FROM url_codes WHERE username=?", (username,))
 
 
@@ -174,9 +167,8 @@ def migrate_membership():
         for column in ('terminated_by', 'reinstated_by'):
             if column not in columns:
                 db.execute(f"ALTER TABLE dismembered ADD COLUMN {column} TEXT")
-        timestamp = int(time.time())
         for row in db.execute("SELECT DISTINCT user FROM dismembered"):
-            revoke_door_credentials(db, row['user'], timestamp)
+            revoke_door_credentials(db, row['user'])
 
 
 def change_membership(db, username, reinstate, reason, director):
@@ -202,7 +194,7 @@ def change_membership(db, username, reinstate, reason, director):
 
             member_id = db.execute("SELECT id FROM member WHERE username=?", (username,)).fetchone()[0]
             end_directorship(db, member_id, office_date(timestamp).isoformat(), director, timestamp)
-        revoke_door_credentials(db, username, timestamp)
+        revoke_door_credentials(db, username)
     return bool(changed)
 
 def all_member():

@@ -2,7 +2,6 @@
 SQLITE_DB = "/home/hackhub/hackhub.db"
 
 
-EMAIL_LIST_PATH = None
 DOOR_CODE = None
 status_api_secrets = {}
 MESSAGES_FILE = "msgs.txt"

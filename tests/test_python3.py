@@ -3,7 +3,6 @@ import csv
 from contextlib import ExitStack, closing
 from datetime import date, datetime, timezone
 from hashlib import sha256
-from io import BytesIO
 import json
 import os
 import logging
@@ -14,7 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
 from joserfc import jwt
@@ -42,6 +41,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         config.MESSAGES_FILE = str(cls.state / 'msgs.txt')
         config.SECRET_KEY = 'synthetic-session-signing-key'
         config.DOOR_CODE = 'synthetic-shared-code'
+        # An old deployment may still supply this setting.
         config.EMAIL_LIST_PATH = '/synthetic-email-list'
         config.status_api_secrets = {'synthetic-token': 'synthetic-bot'}
         config.OIDC_ISSUER = ISSUER
@@ -122,12 +122,43 @@ class Python3CompatibilityTest(unittest.TestCase):
         close_space.close_space()
         self.assertEqual(messages.read_text(encoding='utf-8'), 'Au revoir\nÀ demain\n')
         self.assertEqual(self.client.get('/api/status/current').json['result']['message'], 'À demain\n')
-        self.assertEqual(self.client.get('/api/status/synthetic-token/open').status_code, 200)
+        opening = self.client.get('/api/status/synthetic-token/open')
+        self.assertIn(opening.json['msg'], ['Opened: ' + message for message in self.hub.open_msgs])
         self.assertTrue(self.client.get('/api/status/current').json['result']['open'])
+        closing_status = self.client.get('/api/status/synthetic-token/close')
+        self.assertIn(closing_status.json['msg'], ['Closed: ' + message for message in self.hub.close_msgs])
+        self.assertFalse(self.client.get('/api/status/current').json['result']['open'])
 
         with self.hub.app.app_context():
             self.assertEqual(self.hub.app.jinja_env.from_string('{{ value|nl2br }}').render(
                 value='<b> &\ntext'), '<p>&lt;b&gt; &amp;<br>\ntext</p>')
+
+    def test_authenticated_status_update_uses_local_messages(self):
+        path = '/hub/status/update'
+        self.assertEqual(self.client.get(path).status_code, 302)
+        self.sign_in()
+        response = self.client.get(path)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('Generate a message', response.text)
+        self.assertIn('Commence hacking', response.text)
+        self.assertIn('Cease hacking', response.text)
+        self.assertNotIn('/api/wisdom', response.text)
+        response = self.client.post(path, data={'state': '1', 'message': 'Commence hacking'})
+        self.assertEqual(response.status_code, 302)
+        current = self.client.get('/api/status/current').json['result']
+        self.assertTrue(current['open'])
+        self.assertEqual(current['message'], 'Commence hacking')
+
+    def test_obsolete_integrations_are_unavailable(self):
+        self.sign_in(director=True)
+        for path in ('/hub/door_code', '/api/irc/nicks', '/synthetic-email-list',
+                     '/api/wisdom', '/api/testing/'):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path).status_code, 404)
+        self.assertEqual(self.client.post('/api/sms', data={'Body': 'OLD CREDENTIAL'}).status_code, 404)
+        self.assertEqual(self.client.post('/api/auth').status_code, 404)
+        self.assertEqual(self.client.post('/api/profile/fixture').status_code, 404)
+        self.assertEqual(self.client.post('/api/status/update').status_code, 405)
 
     def test_membership_pages_graph_and_year_rollover(self):
         from member import Member
@@ -135,8 +166,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         self.sign_in(director=True)
         for path in ('/hub/', '/hub/profile', '/hub/payments', '/hub/status',
                      '/hub/admin', '/hub/admin/payment_dashboard', '/hub/admin/gaps',
-                     '/hub/admin/members', '/hub/admin/applications', '/api/membership',
-                     '/api/irc/nicks', '/synthetic-email-list'):
+                     '/hub/admin/members', '/hub/admin/applications', '/api/membership'):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get(path).status_code, 200)
         with patch.object(logging.getLogger('matplotlib.font_manager'), 'disabled', True):
@@ -822,24 +852,21 @@ class Python3CompatibilityTest(unittest.TestCase):
 
     def test_door_routes_with_synthetic_codes(self):
         self.sign_in()
-        with patch('door_code.word', side_effect=['SYNTHETIC', 'FIXTURE']):
-            self.assertEqual(self.client.get('/hub/door_code').status_code, 200)
-        with patch('api_sms.unlock', return_value=(True, 'fixture unlocked')) as sms_unlock:
-            self.assertEqual(self.client.post('/api/sms', data={'Body': 'synthetic fixture'}).text,
-                             'fixture unlocked')
-            self.assertEqual(self.client.post('/api/sms', data={'Body': 'synthetic fixture'}).text,
-                             'Unknown code.')
-        sms_unlock.assert_called_once_with('fixture')
+        self.assertIn('synthetic-shared-code', self.client.get('/hub/door').text)
         self.assertEqual(self.client.get('/hub/gen_url_code').status_code, 302)
         from door_code import user_url_code
 
         with closing(self.hub.get_db()) as db:
             code = user_url_code(db, 'fixture')
         self.assertRegex(code, r'^[a-z0-9]{64}$')
+        visitor = self.hub.app.test_client()
+        self.assertIn(code, visitor.get(f'/hub/open_door_code/{code}').text)
         with patch('web.unlock', return_value=(True, 'fixture unlocked')) as web_unlock:
-            response = self.client.get(f'/hub/open_door_code_json/{code}')
-        self.assertEqual(response.json, {'unlocked': True, 'message': 'fixture unlocked'})
-        web_unlock.assert_called_once_with('fixture')
+            response = visitor.get(f'/hub/open_door_code_json/{code}')
+            self.assertEqual(response.json, {'unlocked': True, 'message': 'fixture unlocked'})
+            response = visitor.post('/hub/unlock_door_code', data={'code': code})
+            self.assertIn('fixture unlocked', response.text)
+        self.assertEqual(web_unlock.call_args_list, [call('fixture'), call('fixture')])
 
     def test_membership_lifecycle_and_door_revocation(self):
         from member import Member
@@ -866,8 +893,6 @@ class Python3CompatibilityTest(unittest.TestCase):
         with patch('web.unlock', return_value=(True, 'unlocked')) as unlock:
             self.assertEqual(member_client.get('/hub/open_door').status_code, 302)
             unlock.assert_called_once_with('fixture')
-        with patch('door_code.word', side_effect=['OLD', 'CREDENTIAL']):
-            self.assertEqual(member_client.get('/hub/door_code').status_code, 200)
         self.assertEqual(member_client.get('/hub/gen_url_code').status_code, 302)
         with closing(self.hub.get_db()) as db:
             old_url_code = db.execute("SELECT code FROM url_codes").fetchone()[0]
@@ -910,11 +935,9 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertEqual(member_client.get('/hub/open_door_code_json/' + old_url_code).status_code, 404)
             form_response = member_client.post('/hub/unlock_door_code', data={'code': old_url_code})
             self.assertIn('Code not found', form_response.text)
-            sms = member_client.post('/api/sms', data={'Body': 'OLD CREDENTIAL'})
-            self.assertEqual(sms.text, 'Unknown code.')
 
-        with patch('web.unlock') as web_unlock, patch('api_sms.unlock') as sms_unlock:
-            for path in ('/hub/open_door', '/hub/door_code', '/hub/gen_url_code'):
+        with patch('web.unlock') as web_unlock:
+            for path in ('/hub/open_door', '/hub/gen_url_code'):
                 response = member_client.get(path)
                 self.assertEqual(response.status_code, 403)
                 self.assertIn('active membership', response.text)
@@ -928,19 +951,13 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertIn('Active members (2)', director.get(listing).text)
             assert_old_credentials_revoked()
             web_unlock.assert_not_called()
-            sms_unlock.assert_not_called()
 
-        with patch('door_code.word', side_effect=['OLD', 'CREDENTIAL', 'NEW', 'CREDENTIAL']):
-            self.assertIn('NEW CREDENTIAL', member_client.get('/hub/door_code').text)
         self.assertEqual(member_client.get('/hub/gen_url_code').status_code, 302)
         with closing(self.hub.get_db()) as db:
             new_url_code = db.execute("SELECT code FROM url_codes").fetchone()[0]
         self.assertNotEqual(new_url_code, old_url_code)
         with patch('web.unlock', return_value=(True, 'unlocked')) as unlock:
             self.assertTrue(member_client.get('/hub/open_door_code_json/' + new_url_code).json['unlocked'])
-            unlock.assert_called_once_with('fixture')
-        with patch('api_sms.unlock', return_value=(True, 'unlocked')) as unlock:
-            self.assertEqual(member_client.post('/api/sms', data={'Body': 'NEW CREDENTIAL'}).text, 'unlocked')
             unlock.assert_called_once_with('fixture')
 
         self.assertEqual(director.post(terminate, data=dict(form, reason='Second resignation', csrf_token=csrf)).status_code, 303)
@@ -955,7 +972,7 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertIsNone(second['date_reset'])
             self.assertEqual(db.execute("SELECT * FROM payment").fetchall(), payments)
 
-    def test_membership_migration_preserves_history_and_revokes_legacy_codes(self):
+    def test_membership_migration_preserves_history_and_revokes_url_codes(self):
         from member import migrate_membership
 
         with closing(self.hub.get_db()) as db:
@@ -974,7 +991,8 @@ class Python3CompatibilityTest(unittest.TestCase):
                 'user', 'timestamp', 'reason', 'date_reset', 'reason_reset', 'terminated_by', 'reinstated_by',
             )), ('fixture', 10, 'Original reason', 20, 'Original reinstatement', None, None))
             self.assertEqual(db.execute("SELECT count(*) FROM url_codes").fetchone()[0], 0)
-            self.assertIsNotNone(db.execute("SELECT used FROM door_codes").fetchone()[0])
+            sms = db.execute("SELECT user, code, created, used FROM door_codes").fetchone()
+            self.assertEqual(tuple(sms), ('fixture', 'LEGACY SMS', 5, None))
 
     def test_company_register_and_snapshot(self):
         path = '/hub/admin/company-records'
@@ -1259,7 +1277,7 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM director_appointments").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT user FROM treasurer").fetchone()[0], 'legacy')
 
-    def test_mqtt_callbacks_and_wisdom_without_network(self):
+    def test_mqtt_callbacks_without_network(self):
         import paho.mqtt.client as mqtt
         from unlock import unlock
 
@@ -1282,6 +1300,3 @@ class Python3CompatibilityTest(unittest.TestCase):
         broker.tls_set.assert_called_once()
         broker.disconnect.assert_called_once()
         broker.loop_stop.assert_called_once()
-
-        with patch('api_status.urllib.request.urlopen', return_value=BytesIO(b'{"wisdom":"fixture"}')):
-            self.assertEqual(self.client.get('/api/wisdom').json, {'wisdom': 'fixture'})

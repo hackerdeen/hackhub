@@ -1,11 +1,11 @@
-from flask import request, jsonify, Response, json, redirect, abort, render_template, session, json
+from flask import request, jsonify, redirect, abort, render_template, session
 from hackhub import app, spaceapi, get_db, write_transaction, DOOR_CODE
 from member import Member, is_active_member
 from keycloak import complete_application_profile, membership_classification, user_profile
 from status import Status, new_status
 from event import new_event, recent_events
 from bank import bank
-from door_code import new_code, add_url_code, user_url_code
+from door_code import add_url_code, user_url_code
 from decorators import login_required, is_director
 from authlib.common.urls import add_params_to_uri
 from authlib.integrations.flask_client import OAuth, OAuthError
@@ -16,6 +16,7 @@ from requests import RequestException
 from settings import (
     OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_CALLBACK_URL,
     OIDC_LOGOUT_REDIRECT_URL, MONTHLY_SUBSCRIPTION_RATES, MEMBERSHIP_ARTICLES_URL,
+    open_msgs, close_msgs,
 )
 from payments import membership
 from contextlib import closing
@@ -23,7 +24,7 @@ from copy import deepcopy
 from secrets import compare_digest, token_urlsafe
 import datetime
 from time import time
-import urllib.request, urllib.parse, urllib.error
+import urllib.parse
 
 app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE='Lax')
 app.jinja_env.globals['is_director'] = is_director
@@ -332,7 +333,10 @@ def hub_status():
 @login_required
 def hub_status_update():
     if request.method == 'GET':
-        return render_template('status_update.html', status=Status().status)
+        return render_template(
+            'status_update.html', status=Status().status,
+            messages={'1': open_msgs, '0': close_msgs},
+        )
     elif request.method == 'POST':
         if not ( request.form['state'] == '0' or request.form['state'] == '1' ):
             abort(400)
@@ -369,15 +373,6 @@ def open_door():
 def open_door_res(msg):
     msg = urllib.parse.unquote_plus(msg)
     return render_template("open_door.html", response=msg)
-
-@app.route('/hub/door_code')
-@login_required
-def door_code():
-    code = new_code(session['username'])
-    if code is None:
-        return render_template("open_door.html", response="Electronic door access requires active membership."), 403
-    return render_template("door_code.html", code=code)
-
 
 def unlock_code(code):
     with write_transaction() as db:

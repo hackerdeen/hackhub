@@ -28,7 +28,7 @@ sudo apt update
 sudo apt install git apache2 libapache2-mod-wsgi-py3 ca-certificates \
     python3-venv python3-flask python3-paho-mqtt \
     python3-matplotlib python3-requests \
-    sqlite3 wbritish-small
+    sqlite3
 
 sudo adduser --system --group --home /home/hackhub \
     --shell /usr/sbin/nologin hackhub
@@ -43,7 +43,7 @@ cd /opt/hackhub/development
 .venv/bin/python -m pip check
 ```
 
-Use Debian's System Python for both the venv and mod_wsgi. `wbritish-small` supplies the SMS code word list.
+Use Debian's System Python for both the venv and mod_wsgi.
 
 ## Configuration
 
@@ -67,7 +67,6 @@ OIDC_CLIENT_ID = "hackhub-dev"
 OIDC_CLIENT_SECRET = "<Keycloak client secret>"
 OIDC_CALLBACK_URL = "https://hackhub.fenden.uk/hub/login/callback"
 OIDC_LOGOUT_REDIRECT_URL = "https://hackhub.fenden.uk/"
-EMAIL_LIST_PATH = None
 status_api_secrets = {}
 DOOR_CODE = None
 ```
@@ -127,10 +126,10 @@ sessions acquire director access on their next sign-in.
 |---|---|
 | MQTT (v5, TLS) | `MQTT_BROKER`, `MQTT_BROKER_PORT` (int), `MQTT_BROKER_USER`, `MQTT_BROKER_PW` |
 | Outside door code | `DOOR_CODE` |
-| Mailing list export | `EMAIL_LIST_PATH` |
 | Status API | `status_api_secrets` (dict of lowercase tokens to actor names) |
 
-MQTT uses the `cmd` topic. Are we still using SMS? SMS providers POST a `Body` field to `/api/sms`; restrict the endpoint to authorised providers. Restrict any email export too. Use rotated credentials and verified TLS. Missing credentials do not disable all integration routes; isolate test deployments accordingly.
+MQTT uses the `cmd` topic. Use rotated credentials and verified TLS. Missing credentials do not disable all integration routes; isolate test deployments accordingly.
+The web status form and shared-secret status API use the local opening and closing message lists.
 
 ## Database and state
 
@@ -234,7 +233,7 @@ Directors can terminate or reinstate membership under **Admin → Active and
 former members**. Changes take effect immediately and record the reason and
 director. HackHub keeps membership history, payments and the user's Keycloak
 account. Electronic door access follows active membership regardless of arrears.
-Termination invalidates SMS and URL credentials. Reinstated members can
+Termination invalidates personal unlock URLs. Reinstated members can
 generate new credentials. The shared static door code stays available as before.
 
 For an existing database, stop Apache, back up SQLite and run this once from
@@ -321,4 +320,4 @@ Verify with `PRAGMA integrity_check;`. Retain protected off-host copies of the d
 - Balance template/POST and `Member.add_bank_payment` are incomplete.
 - Some SQLite callers emit `ResourceWarning`.
 
-Previous Debian 13 deployment checks covered a restored SQLite database, Apache and MQTT. The offline suite uses synthetic OIDC responses. Live SMS delivery remains unverified.
+Previous Debian 13 deployment checks covered a restored SQLite database, Apache and MQTT. The offline suite uses synthetic OIDC responses.

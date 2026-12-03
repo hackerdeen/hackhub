@@ -1,9 +1,7 @@
-from flask import request, jsonify, Response, json, redirect, abort
+from flask import jsonify, redirect, abort
 import hackhub
 from hackhub import app
-from status import Status, StatusTable, new_status
-from member import Member
-import urllib.request, urllib.parse, urllib.error
+from status import Status, StatusTable
 import random
 
 @app.route("/api/statuses", methods=['GET'])
@@ -27,29 +25,6 @@ def webapi_status(theid):
     except LookupError:
         abort(404)
     return jsonify({'result': status})
-
-#@app.route("/api/status/update", methods=['POST'])
-#def webapi_status_update():
-#    try:
-#        if not Member(request.json['username']).verify_password(request.json['password']):
-#            abort(403)
-#        if request.json['state'] == 1 or request.json['state'] == 0:
-#            new_status(request.json['state'], request.json['message'], request.json['username'])
-#        else:
-#            abort(400)
-#    except (ValueError, KeyError, TypeError) as error:
-#        abort(400)
-
-@app.route("/api/testing/")
-def api_testing():
-    return redirect("/")
-
-@app.route("/api/wisdom")
-def api_wisdom():
-    url = "http://idea.bodaegl.com/cah.json"
-    with urllib.request.urlopen(url, timeout=5) as response:
-        data = json.load(response)
-    return jsonify(data)
 
 def close_space(who):
     msg = random.choice(hackhub.close_msgs)

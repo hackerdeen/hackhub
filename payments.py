@@ -30,13 +30,3 @@ def membership():
     counts = ((month, year, Payments(month, year).count())
               for month, year in _recent_months(36))
     return [entry for entry in counts if entry[2]]
-
-def member_list():
-    members = {}
-    curr = hackhub.get_db().cursor()
-    for month, year in _recent_months(2):
-        for user in Payments(month, year).payments:
-            curr.execute("SELECT username, email FROM member WHERE username = ?", user)
-            res = curr.fetchone()
-            members[res[1]] = res[0]
-    return members
