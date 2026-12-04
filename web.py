@@ -8,7 +8,7 @@ from event import new_event, recent_events
 from unlock import unlock
 from bank import bank
 from door_code import change_url_code, user_url_code
-from decorators import login_required, is_director
+from decorators import login_required, is_director, show_admin_link
 from authlib.common.urls import add_params_to_uri
 from authlib.integrations.flask_client import OAuth, OAuthError
 from joserfc import jwt
@@ -29,6 +29,7 @@ from time import time
 
 app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE='Lax')
 app.jinja_env.globals['is_director'] = is_director
+app.jinja_env.globals['show_admin_link'] = show_admin_link
 oidc = OAuth(app).register(
     'keycloak',
     client_id=OIDC_CLIENT_ID,

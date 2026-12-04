@@ -22,6 +22,7 @@
 <li><a href="/hub/payments">Payments</a></li>
 <li><a href="/hub/status">Space Status</a></li>
 <li><a href="/hub/door">Unlock Door</a></li>
+{% if show_admin_link() %}<li><a href="/hub/admin">Admin</a></li>{% endif %}
 <li><a href="/hub/logout">Logout</a></li>
 </ul>
 </div>
@@ -29,7 +30,7 @@
 {% block content %}{% endblock %}
 </div>
 <div id="footer">
-<p>Powered by HackHub.{% if is_director() %} <a href="/hub/admin">Admin section</a>.{% endif %}</p>
+<p>Powered by HackHub.</p>
 </div>
 </div>
 </body>

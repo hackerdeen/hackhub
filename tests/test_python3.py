@@ -311,7 +311,7 @@ class Python3CompatibilityTest(unittest.TestCase):
         def visit(path, method='GET'):
             return self.client.open(path, method=method, base_url=LOGOUT_REDIRECT)
 
-        self.assertIn(b'Admin section', visit('/hub/').data)
+        self.assertIn(b'<a href="/hub/admin">Admin</a>', visit('/hub/').data)
         self.assertEqual(visit('/hub/admin').status_code, 200)
         self.assertEqual(visit('/hub/admin/payment_dashboard').status_code, 200)
         csrf = self.admin_form_token(self.client, '/hub/admin', LOGOUT_REDIRECT)
@@ -330,13 +330,14 @@ class Python3CompatibilityTest(unittest.TestCase):
             self.assertEqual(set(session), {'username', 'oidc_issuer', 'oidc_subject', 'director_until', 'director_issued_at', 'admin_csrf'})
 
         with patch('decorators.time', return_value=expires), ExitStack() as stack:
-            self.assertNotIn(b'Admin section', visit('/hub/').data)
+            self.assertIn(b'<a href="/hub/admin">Admin</a>', visit('/hub/').data)
             self.assertEqual(visit('/hub/admin/payment', 'POST').status_code, 403)
             self.assertEqual(visit('/hub/admin/balance', 'POST').status_code, 403)
             self.assertEqual(visit('/hub/admin').location, '/hub/login')
             state, _ = self.oidc_provider(stack, resources={CLIENT_ID: {'roles': ['member']}})
             self.assertEqual(self.oidc_callback(state).location, '/hub/')
             self.assertEqual(visit('/hub/admin').status_code, 403)
+            self.assertNotIn(b'<a href="/hub/admin">Admin</a>', visit('/hub/').data)
 
     def test_admin_denied_without_valid_director_role(self):
         cases = [
@@ -352,7 +353,7 @@ class Python3CompatibilityTest(unittest.TestCase):
                 self.client = self.hub.app.test_client()
                 state, _ = self.oidc_provider(stack, resources=resources, invalid_access=invalid_access)
                 self.assertEqual(self.oidc_callback(state).location, '/hub/')
-                self.assertNotIn(b'Admin section', self.client.get('/hub/', base_url=LOGOUT_REDIRECT).data)
+                self.assertNotIn(b'<a href="/hub/admin">Admin</a>', self.client.get('/hub/', base_url=LOGOUT_REDIRECT).data)
                 for rule in self.hub.app.url_map.iter_rules():
                     if rule.rule.startswith('/hub/admin'):
                         for method in rule.methods & {'GET', 'POST'}:

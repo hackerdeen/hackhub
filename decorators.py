@@ -11,14 +11,19 @@ def has_member_session():
 
 
 def is_director(db=None):
-    if not has_member_session() or session.get('director_until', 0) <= time():
+    return session.get('director_until', 0) > time() and show_admin_link(db)
+
+
+def show_admin_link(db=None):
+    # Keep the navigation visible after a previously validated grant expires.
+    if not has_member_session() or 'director_until' not in session:
         return False
     from hackhub import get_db
     from member import is_active_member
 
     if db is None:
         with closing(get_db()) as connection:
-            return is_director(connection)
+            return show_admin_link(connection)
     username = session['username']
     if not is_active_member(db, username):
         return False
